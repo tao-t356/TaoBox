@@ -120,7 +120,7 @@ SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)/$(basename "$0")"
 APP_NAME="TaoBox"
 REPO_SLUG="tao-t356/TaoBox"
-TOOLBOX_VERSION="0.16.8"
+TOOLBOX_VERSION="0.17.0"
 DEFAULT_JSHOOK="123"
 CURRENT_USER="$(id -un)"
 CURRENT_HOME="${HOME:-/root}"
@@ -179,15 +179,94 @@ repeat_char() {
 }
 
 get_primary_ip() {
-  hostname -I 2>/dev/null | awk '{print $1}'
+  local ip=""
+  if have_cmd hostname; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [ -z "${ip}" ] && have_cmd ip; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  if [ -z "${ip}" ] && have_cmd ip; then
+    ip="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  printf '%s' "${ip}"
 }
 
 get_os_pretty_name() {
   if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    printf '%s' "${PRETTY_NAME:-Linux}"
+    (
+      . /etc/os-release
+      printf '%s' "${PRETTY_NAME:-Linux}"
+    )
   else
     uname -s
+  fi
+}
+
+get_os_id() {
+  if [ -r /etc/os-release ]; then
+    (
+      . /etc/os-release
+      printf '%s' "${ID:-}"
+    )
+  fi
+}
+
+get_realm_summary() {
+  local enabled_count=0
+  if [ ! -x "${REALM_BIN}" ]; then
+    printf 'not-installed'
+    return 0
+  fi
+  enabled_count="$(realm_enabled_rule_count)"
+  if have_cmd systemctl && systemctl is-active --quiet realm 2>/dev/null; then
+    printf 'active(%s)' "${enabled_count}"
+  else
+    printf 'stopped(%s)' "${enabled_count}"
+  fi
+}
+
+get_auto_shutdown_summary() {
+  local expiry=""
+  expiry="$(auto_shutdown_read_expiry)"
+  if [ -z "${expiry}" ]; then
+    printf '未设置'
+  else
+    printf '%s' "${expiry}"
+  fi
+}
+
+get_firewall_summary() {
+  local backend=""
+  backend="$(detect_firewall_backend)"
+  case "${backend}" in
+    ufw)
+      if ufw status 2>/dev/null | grep -q 'Status: active'; then
+        printf 'ufw(active)'
+      else
+        printf 'ufw(inactive)'
+      fi
+      ;;
+    firewalld)
+      printf 'firewalld(active)'
+      ;;
+    *)
+      printf '未启用'
+      ;;
+  esac
+}
+
+get_singbox_summary() {
+  if ! have_cmd sing-box && [ ! -x /usr/local/bin/vless-xhttp-reality-self ]; then
+    printf '未安装'
+    return 0
+  fi
+  if have_cmd systemctl && systemctl is-active --quiet sing-box 2>/dev/null; then
+    printf '运行中'
+  elif [ -x /usr/local/bin/vless-xhttp-reality-self ]; then
+    printf '已安装'
+  else
+    printf '未运行'
   fi
 }
 
@@ -246,6 +325,7 @@ menu_exit_item() {
 print_logo() {
   local primary_ip=""
   local kernel=""
+  local arch=""
   local os_name=""
   local uptime_text=""
   local border=""
@@ -254,16 +334,19 @@ print_logo() {
   local docker_state=""
   local kernel_state=""
   local bbr_state=""
+  local realm_state=""
 
   primary_ip="$(get_primary_ip)"
   kernel="$(uname -r 2>/dev/null || printf 'unknown')"
+  arch="$(uname -m 2>/dev/null || printf 'unknown')"
   os_name="$(get_os_pretty_name)"
   uptime_text="$(uptime -p 2>/dev/null || uptime 2>/dev/null || printf 'unknown')"
   docker_state="$(get_docker_summary)"
   kernel_state="$(get_xanmod_summary)"
   bbr_state="$(get_bbr_summary)"
+  realm_state="$(get_realm_summary)"
   border="$(repeat_char "═" 62)"
-  title_line="${APP_NAME} | VPS Toolbox | v${TOOLBOX_VERSION}"
+  title_line="${APP_NAME} | VPS Toolbox | v${TOOLBOX_VERSION} (${arch})"
 
   say "${C_CYAN}╔${border}╗${C_RESET}"
   printf '%s\n' "${C_CYAN}║${C_RESET} ${C_BOLD}$(printf '%-60.60s' "${title_line}")${C_RESET} ${C_CYAN}║${C_RESET}"
@@ -281,7 +364,7 @@ print_logo() {
   line="Uptime : ${uptime_text}"
   printf '%s\n' "${C_CYAN}║${C_RESET} $(printf '%-60.60s' "${line}") ${C_CYAN}║${C_RESET}"
 
-  line="Status : docker=${docker_state}   kernel=${kernel_state}   tcp=${bbr_state}"
+  line="Status : docker=${docker_state}  realm=${realm_state}  tcp=${bbr_state}(${kernel_state})"
   printf '%s\n' "${C_CYAN}║${C_RESET} $(printf '%-60.60s' "${line}") ${C_CYAN}║${C_RESET}"
 
   say "${C_CYAN}╚${border}╝${C_RESET}"
@@ -303,31 +386,35 @@ run_docker() {
   fi
 }
 
+has_controlling_tty() {
+  [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null
+}
+
 prompt_read() {
-  if [ -r /dev/tty ]; then
-    read -r "$@" < /dev/tty
+  if has_controlling_tty; then
+    read -r "$@" < /dev/tty || return 1
   else
-    read -r "$@"
+    read -r "$@" || return 1
   fi
 }
 
 prompt_secret() {
-  if [ -r /dev/tty ]; then
-    read -r -s "$@" < /dev/tty
+  if has_controlling_tty; then
+    read -r -s "$@" < /dev/tty || return 1
   else
-    read -r -s "$@"
+    read -r -s "$@" || return 1
   fi
 }
 
 run_with_tty() {
-  if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+  if has_controlling_tty && [ -w /dev/tty ] && (: >/dev/tty) 2>/dev/null; then
     "$@" < /dev/tty > /dev/tty 2>&1
   else
     "$@"
   fi
 }
 
-pause() { printf '\n'; prompt_read -p "按回车继续..." _; }
+pause() { printf '\n'; prompt_read -p "按回车继续..." _ || true; }
 
 require_cmd() {
   if ! have_cmd "$1"; then
@@ -652,62 +739,40 @@ option_show_system_info() {
   local os_name="unknown"
   local local_ip="unknown"
 
-  if [ -r /etc/os-release ]; then
-    os_name="$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}")"
-  fi
+  os_name="$(get_os_pretty_name)"
+  local_ip="$(get_primary_ip)"
+  local_ip="${local_ip:-unknown}"
 
-  if have_cmd hostname; then
-    local_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || printf 'unknown')"
-  fi
-
-  say "${C_BOLD}${C_CYAN}系统信息${C_RESET}"
-  say "--------------------------------------------------"
+  say "${C_BOLD}${C_CYAN}系统信息总览${C_RESET}"
+  print_divider
   say "主机名: $(hostname)"
   say "当前用户: ${CURRENT_USER}"
   say "系统: ${os_name}"
+  say "架构: $(uname -m 2>/dev/null || printf 'unknown')"
   say "内核: $(uname -srmo 2>/dev/null || uname -a)"
   say "本机 IP: ${local_ip}"
   say "启动时间: $(uptime -p 2>/dev/null || uptime)"
   say "时间: $(date '+%Y-%m-%d %H:%M:%S %Z')"
-  say "--------------------------------------------------"
+  say "防火墙: $(get_firewall_summary)"
+  say "到期关机: $(get_auto_shutdown_summary)"
+  print_divider
 
   if have_cmd free; then
     say "[内存]"
     free -h
-    say "--------------------------------------------------"
+    print_divider
   fi
 
   if have_cmd df; then
     say "[磁盘]"
     df -h /
-    say "--------------------------------------------------"
+    print_divider
   fi
 
   if have_cmd ss; then
-    say "[监听端口]"
+    say "[监听端口（前 12 行）]"
     ss -tulpn 2>/dev/null | sed -n '1,12p'
   fi
-}
-
-option_taobox_speed_info() {
-  say "${C_BOLD}${C_CYAN}TaoBox Speed${C_RESET}"
-  say "--------------------------------------------------"
-  say "仓库: https://github.com/tao-t356/TaoBox"
-  say "用途: TCP 智能调优 + XanMod / BBRv3 + Argo VMess WebSocket 节点部署"
-  say "要求: Debian / Ubuntu、root、Cloudflare / GitHub 出站正常"
-  say "运行方式: 会从 GitHub 拉取 TaoBox 内置 scripts/taobox-speed.sh 并执行"
-  say "功能: 完整流程、重启续跑、doctor、repair、speedtest、netcheck、订阅输出"
-  say "--------------------------------------------------"
-}
-
-option_vless_project_info() {
-  say "${C_BOLD}${C_CYAN}vless-xhttp-reality-self${C_RESET}"
-  say "--------------------------------------------------"
-  say "仓库: https://github.com/tao-t356/vless-xhttp-reality-self"
-  say "用途: 启动上游最新安装、更新和管理菜单"
-  say "要求: root、Linux amd64；具体要求以上游菜单为准"
-  say "运行方式: 每次直接下载并执行上游 main/install.sh，自动跟随上游更新"
-  say "--------------------------------------------------"
 }
 
 run_remote_installer() {
@@ -728,8 +793,12 @@ run_remote_installer() {
   if [ "$(id -u)" -ne 0 ]; then
     err "${project_name} 建议使用 root 运行。"
     printf '\n'
-    prompt_read -p "按回车返回工具箱..." _
+    prompt_read -p "按回车返回工具箱..." _ || true
     return 0
+  fi
+
+  if [ -n "${note}" ]; then
+    say "说明: ${note}"
   fi
 
   jshook="$(get_effective_jshook)"
@@ -758,7 +827,7 @@ run_remote_installer() {
   if ! tmp_file="$(mktemp)"; then
     err "无法创建临时文件。"
     printf '\n'
-    prompt_read -p "按回车返回工具箱..." _
+    prompt_read -p "按回车返回工具箱..." _ || true
     return 0
   fi
   if have_cmd curl; then
@@ -787,7 +856,7 @@ run_remote_installer() {
     err "需要 curl 或 wget 其中一个命令。"
     rm -f "${tmp_file}"
     printf '\n'
-    prompt_read -p "按回车返回工具箱..." _
+    prompt_read -p "按回车返回工具箱..." _ || true
     return 0
   fi
 
@@ -821,7 +890,7 @@ run_remote_installer() {
     err "下载到的 ${project_name} 安装脚本不可用，已停止执行。"
     rm -f "${tmp_file}"
     printf '\n'
-    prompt_read -p "按回车返回工具箱..." _
+    prompt_read -p "按回车返回工具箱..." _ || true
     return 0
   fi
 
@@ -854,7 +923,7 @@ run_remote_installer() {
     warn "${project_name} 已退出，返回码: ${rc}"
   fi
   printf '\n'
-  prompt_read -p "按回车返回工具箱..." _
+  prompt_read -p "按回车返回工具箱..." _ || true
   return 0
 }
 
@@ -882,33 +951,13 @@ EOF
 }
 
 
-option_run_taobox_speed() {
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu) ;;
-      *)
-        warn "当前系统不是 Debian / Ubuntu，脚本可能不兼容。"
-        ;;
-    esac
-  fi
-
-  run_remote_installer \
-    "TaoBox Speed" \
-    "https://raw.githubusercontent.com/tao-t356/TaoBox/main/scripts/taobox-speed.sh" \
-    "它会进入 TaoBox Speed 一体化流程：XanMod / BBRv3 / TCP 调优 + 节点部署。"
-}
-
 option_run_bbr_direct_optimize() {
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu) ;;
-      *)
-        warn "当前系统不是 Debian / Ubuntu，脚本可能不兼容。"
-        ;;
-    esac
-  fi
+  case "$(get_os_id)" in
+    debian|ubuntu) ;;
+    *)
+      warn "当前系统不是 Debian / Ubuntu，脚本可能不兼容。"
+      ;;
+  esac
 
   run_remote_installer \
     "TaoBox Speed · BBR 直连/落地优化" \
@@ -916,34 +965,23 @@ option_run_bbr_direct_optimize() {
     "对接 Eric86777/vps-tcp-tune 菜单 3：BBR 直连/落地优化（智能带宽检测）。" \
     "--tcp-direct"
 }
-option_run_vless_project() {
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu) ;;
-      *)
-        warn "当前系统不是 Debian / Ubuntu，脚本可能不兼容。"
-        ;;
-    esac
-  fi
 
-  say "即将直接运行 vless-xhttp-reality-self 上游最新安装脚本。"
-  say "- 上游命令: bash <(curl -fsSL https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh)"
-  say "- TaoBox 仅负责可靠下载、TTY 交互和旧命令兼容，不再固定 dist 版本"
+option_run_vless_project() {
+  case "$(get_os_id)" in
+    debian|ubuntu) ;;
+    *)
+      warn "当前系统不是 Debian / Ubuntu，脚本可能不兼容。"
+      ;;
+  esac
+
+  say "即将启动多协议脚本（sing-box 核心 · 支持 amd64 / arm64 / armv7）。"
+  say "- 上游项目: https://github.com/tao-t356/vless-xhttp-reality-self"
+  say "- 特性: VLESS+REALITY / Hysteria2 / AnyTLS / SS-2022 / Argo / L2TP / SOCKS5 / SNI 测速"
+  say "- TaoBox 每次直连拉取上游最新 install.sh 并保留 TTY 交互，自动跟随上游更新"
   printf '\n'
   run_remote_installer \
     "vless-xhttp-reality-self" \
     "https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh"
-}
-
-option_npm_docker_info() {
-  say "${C_BOLD}${C_CYAN}Docker + Nginx Proxy Manager${C_RESET}"
-  say "--------------------------------------------------"
-  say "仓库: https://github.com/tao-t356/Docker-Nginx-Proxy-Manager"
-  say "用途: 安装 / 卸载 Docker 与 Nginx Proxy Manager"
-  say "原始命令: wget -qO n https://raw.githubusercontent.com/tao-t356/Docker-Nginx-Proxy-Manager/main/install.sh && bash n"
-  say "当前工具箱会改成 jshook 兼容方式下载后执行。"
-  say "--------------------------------------------------"
 }
 
 option_run_npm_docker() {
@@ -951,16 +989,6 @@ option_run_npm_docker() {
     "Docker-Nginx-Proxy-Manager" \
     "https://raw.githubusercontent.com/tao-t356/Docker-Nginx-Proxy-Manager/main/install.sh" \
     "上游菜单可安装或卸载 Docker 与 Nginx Proxy Manager。"
-}
-
-option_nexttrace_info() {
-  say "${C_BOLD}${C_CYAN}NextTrace${C_RESET}"
-  say "--------------------------------------------------"
-  say "官网: https://nxtrace.org"
-  say "用途: 路由追踪 / 网络诊断"
-  say "原始命令: curl -sL https://nxtrace.org/nt | bash"
-  say "当前工具箱会改成 jshook 兼容方式下载后执行。"
-  say "--------------------------------------------------"
 }
 
 option_run_nexttrace() {
@@ -981,13 +1009,10 @@ option_run_warp() {
   local warp_url=""
   warp_url="${WARP_INSTALLER_URL:-https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh}"
 
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu|centos|rhel|fedora|alpine) ;;
-      *) warn "当前系统未在 fscarmen 常见支持列表内，脚本可能不兼容。" ;;
-    esac
-  fi
+  case "$(get_os_id)" in
+    debian|ubuntu|centos|rhel|fedora|alpine) ;;
+    *) warn "当前系统未在 fscarmen 常见支持列表内，脚本可能不兼容。" ;;
+  esac
 
   say "${C_BOLD}${C_CYAN}Cloudflare WARP (fscarmen)${C_RESET}"
   say "--------------------------------------------------"
@@ -1047,16 +1072,13 @@ option_install_xanmod() {
     return 1
   fi
 
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu) ;;
-      *)
-        err "XanMod 安装流程当前只支持 Debian / Ubuntu。"
-        return 1
-        ;;
-    esac
-  fi
+  case "$(get_os_id)" in
+    debian|ubuntu) ;;
+    *)
+      err "XanMod 安装流程当前只支持 Debian / Ubuntu。"
+      return 1
+      ;;
+  esac
 
   if ! root_cmd="$(sudo_prefix)"; then
     err "需要 root 或 sudo 权限才能安装 XanMod。"
@@ -1067,6 +1089,11 @@ option_install_xanmod() {
   codename="$(get_linux_codename 2>/dev/null || true)"
   if [ -z "${package_name}" ]; then
     err "无法识别 CPU 等级，已停止。"
+    return 1
+  fi
+
+  if [ -z "${codename}" ]; then
+    err "无法识别系统发行版代号（codename），已停止安装。"
     return 1
   fi
 
@@ -1107,12 +1134,18 @@ apt-get update
 apt-get install -y ${package_name}
 EOF
 
+  local install_rc=0
   if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}"
+    ${root_cmd} bash "${tmp_script}" || install_rc=$?
   else
-    bash "${tmp_script}"
+    bash "${tmp_script}" || install_rc=$?
   fi
   rm -f "${tmp_script}"
+
+  if [ "${install_rc}" -ne 0 ]; then
+    err "XanMod 安装失败（退出码 ${install_rc}），已取消重启提示。"
+    return "${install_rc}"
+  fi
 
   ok "XanMod 安装命令已执行完成。"
   warn "请确认安装日志无报错。切换到 XanMod 新内核需要重启系统。"
@@ -1202,12 +1235,17 @@ if command -v sysctl >/dev/null 2>&1; then
 fi
 EOF
 
+  local bbr_rc=0
   if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}"
+    ${root_cmd} bash "${tmp_script}" || bbr_rc=$?
   else
-    bash "${tmp_script}"
+    bash "${tmp_script}" || bbr_rc=$?
   fi
   rm -f "${tmp_script}"
+  if [ "${bbr_rc}" -ne 0 ]; then
+    err "启用 BBR 失败（退出码 ${bbr_rc}）。"
+    return "${bbr_rc}"
+  fi
 
   option_bbr_info
 }
@@ -1260,12 +1298,17 @@ if command -v journalctl >/dev/null 2>&1; then
 fi
 EOF
 
+  local cleanup_rc=0
   if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}"
+    ${root_cmd} bash "${tmp_script}" || cleanup_rc=$?
   else
-    bash "${tmp_script}"
+    bash "${tmp_script}" || cleanup_rc=$?
   fi
   rm -f "${tmp_script}"
+  if [ "${cleanup_rc}" -ne 0 ]; then
+    err "系统清理执行失败（退出码 ${cleanup_rc}）。"
+    return "${cleanup_rc}"
+  fi
 
   say "清理后磁盘使用："
   df -h /
@@ -1676,1175 +1719,12 @@ option_docker_prune_all_images() {
   case "${confirm}" in y|Y) run_docker system prune -a -f ;; *) warn "已取消。" ;; esac
 }
 
-normalize_domain_input() {
-  local domain="$1"
-  domain="$(printf '%s' "${domain}" | sed -E 's#^https?://##; s#/.*$##; s/[[:space:]]//g')"
-  domain="${domain%.}"
-  printf '%s' "${domain}"
-}
-
-is_valid_domain() {
-  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$'
-}
-
-read_app_domain() {
-  local app_name="$1"
-  local result_var="$2"
-  local domain=""
-
-  prompt_read -p "请输入 ${app_name} 域名: " domain
-  domain="$(normalize_domain_input "${domain}")"
-
-  if ! is_valid_domain "${domain}"; then
-    err "域名格式无效。示例: app.example.com"
-    return 1
-  fi
-
-  printf -v "${result_var}" '%s' "${domain}"
-}
-
 is_valid_port() {
   local port="$1"
   case "${port}" in
     ''|*[!0-9]*) return 1 ;;
   esac
   [ "${port}" -ge 1 ] 2>/dev/null && [ "${port}" -le 65535 ] 2>/dev/null
-}
-
-sanitize_slug() {
-  local slug="$1"
-  slug="$(printf '%s' "${slug}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_.-' '-')"
-  slug="$(printf '%s' "${slug}" | sed -E 's/^-+//; s/-+$//; s/-+/-/g')"
-  printf '%s' "${slug:-app}"
-}
-
-run_web_gateway_register_proxy() {
-  local app_slug="$1"
-  local app_name="$2"
-  local domain="$3"
-  local upstream_host="$4"
-  local upstream_port="$5"
-  local result_file="${6:-}"
-  local root_cmd=""
-  local tmp_script=""
-  local rc=0
-
-  if ! root_cmd="$(sudo_prefix)"; then
-    err "需要 root 或 sudo 权限才能配置 Web 网关。"
-    return 1
-  fi
-
-  app_slug="$(sanitize_slug "${app_slug}")"
-
-  tmp_script="$(mktemp)"
-  cat > "${tmp_script}" <<'EOF'
-set -euo pipefail
-
-WEB_APP_SLUG="${1:?missing app slug}"
-WEB_APP_NAME="${2:?missing app name}"
-WEB_DOMAIN="${3:?missing domain}"
-WEB_UPSTREAM_HOST="${4:?missing upstream host}"
-WEB_UPSTREAM_PORT="${5:?missing upstream port}"
-WEB_RESULT_FILE="${6:-}"
-WEB_INTERNAL_HTTPS_PORT="8444"
-SINGBOX_REALITY_LOCAL_PORT="10443"
-SINGBOX_CONFIG="/etc/sing-box/config.json"
-ACME_WEBROOT="/var/www/taobox-acme"
-ACCESS_URL="http://${WEB_DOMAIN}"
-WEB_CERT_IS_TRUSTED=0
-APT_UPDATED=0
-
-log() { printf '%s\n' "$*"; }
-log_warn() { printf '警告: %s\n' "$*" >&2; }
-log_err() { printf '错误: %s\n' "$*" >&2; }
-have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-apt_update_once() {
-  if [ "${APT_UPDATED}" -eq 0 ]; then
-    apt-get update
-    APT_UPDATED=1
-  fi
-}
-
-port_in_use() {
-  local port="$1"
-  if ! have_cmd ss; then
-    return 1
-  fi
-  ss -H -ltn "( sport = :${port} )" 2>/dev/null | grep -q .
-}
-
-port_owned_by() {
-  local port="$1"
-  local name="$2"
-  if ! have_cmd ss; then
-    return 1
-  fi
-  ss -H -ltnp "( sport = :${port} )" 2>/dev/null | grep -qi "${name}"
-}
-
-open_firewall_port() {
-  local port="$1"
-  local proto="${2:-tcp}"
-
-  if have_cmd ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
-  fi
-
-  if have_cmd firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
-    firewall-cmd --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || true
-    firewall-cmd --reload >/dev/null 2>&1 || true
-  fi
-}
-
-safe_domain_name() {
-  printf '%s' "${WEB_DOMAIN}" | tr -c 'A-Za-z0-9_.-' '_'
-}
-
-install_gateway_dependencies() {
-  apt_update_once
-  apt-get install -y ca-certificates curl nginx python3 openssl
-}
-
-ensure_acme_webroot() {
-  mkdir -p "${ACME_WEBROOT}/.well-known/acme-challenge"
-  chmod 755 /var/www "${ACME_WEBROOT}" "${ACME_WEBROOT}/.well-known" "${ACME_WEBROOT}/.well-known/acme-challenge" 2>/dev/null || true
-}
-
-install_certbot_reload_hook() {
-  mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-  cat > /etc/letsencrypt/renewal-hooks/deploy/taobox-nginx-reload.sh <<'HOOKEOF'
-#!/usr/bin/env bash
-systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1 || true
-HOOKEOF
-  chmod +x /etc/letsencrypt/renewal-hooks/deploy/taobox-nginx-reload.sh
-}
-
-use_letsencrypt_cert_if_present() {
-  local live_dir="/etc/letsencrypt/live/${WEB_DOMAIN}"
-
-  if [ -s "${live_dir}/fullchain.pem" ] && [ -s "${live_dir}/privkey.pem" ]; then
-    WEB_ORIGIN_CERT="${live_dir}/fullchain.pem"
-    WEB_ORIGIN_KEY="${live_dir}/privkey.pem"
-    WEB_CERT_IS_TRUSTED=1
-    install_certbot_reload_hook
-    return 0
-  fi
-
-  return 1
-}
-
-obtain_public_cert() {
-  ensure_acme_webroot
-  apt-get install -y certbot >/dev/null 2>&1 || return 1
-
-  if certbot certonly \
-    --webroot -w "${ACME_WEBROOT}" \
-    -d "${WEB_DOMAIN}" \
-    --cert-name "${WEB_DOMAIN}" \
-    --non-interactive \
-    --agree-tos \
-    --register-unsafely-without-email \
-    --keep-until-expiring; then
-    use_letsencrypt_cert_if_present
-    return $?
-  fi
-
-  return 1
-}
-
-ensure_origin_cert() {
-  local cert_dir="/etc/ssl/taobox-web"
-  local safe_domain=""
-
-  if use_letsencrypt_cert_if_present || obtain_public_cert; then
-    return 0
-  fi
-
-  log_warn "无法为 ${WEB_DOMAIN} 申请 Let's Encrypt 证书，将临时使用自签名证书；浏览器会提示不安全。请确认域名解析到本机且 80/tcp 可访问后重新运行安装。"
-
-  safe_domain="$(safe_domain_name)"
-  WEB_ORIGIN_CERT="${cert_dir}/${safe_domain}.crt"
-  WEB_ORIGIN_KEY="${cert_dir}/${safe_domain}.key"
-
-  if [ -s "${WEB_ORIGIN_CERT}" ] && [ -s "${WEB_ORIGIN_KEY}" ]; then
-    return 0
-  fi
-
-  mkdir -p "${cert_dir}"
-  openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
-    -keyout "${WEB_ORIGIN_KEY}" \
-    -out "${WEB_ORIGIN_CERT}" \
-    -subj "/CN=${WEB_DOMAIN}" \
-    -addext "subjectAltName=DNS:${WEB_DOMAIN}" >/dev/null 2>&1
-  chmod 600 "${WEB_ORIGIN_KEY}"
-}
-
-install_nginx_stream_module() {
-  if nginx -V 2>&1 | grep -q -- '--with-stream=dynamic'; then
-    if [ ! -f /usr/lib/nginx/modules/ngx_stream_module.so ]; then
-      apt_update_once
-      apt-get install -y libnginx-mod-stream
-    fi
-
-    if [ -f /usr/lib/nginx/modules/ngx_stream_module.so ] && \
-      ! grep -Rqs 'ngx_stream_module.so' /etc/nginx/modules-enabled 2>/dev/null; then
-      mkdir -p /etc/nginx/modules-enabled
-      printf '%s\n' 'load_module modules/ngx_stream_module.so;' > /etc/nginx/modules-enabled/50-mod-stream.conf
-    fi
-  fi
-}
-
-ensure_nginx_stream_include() {
-  local include_line="include /etc/nginx/stream.d/*.conf;"
-
-  mkdir -p /etc/nginx/stream.d
-  if grep -Fq "${include_line}" /etc/nginx/nginx.conf; then
-    return 0
-  fi
-
-  cp /etc/nginx/nginx.conf "/etc/nginx/nginx.conf.taobox-web-backup.$(date +%Y%m%d_%H%M%S)" || true
-  python3 - <<'PY'
-from pathlib import Path
-
-path = Path("/etc/nginx/nginx.conf")
-text = path.read_text()
-include_line = "include /etc/nginx/stream.d/*.conf;"
-if include_line not in text:
-    marker = "\nhttp {"
-    if marker in text:
-        text = text.replace(marker, "\n" + include_line + "\n\nhttp {", 1)
-    else:
-        text = text.rstrip() + "\n" + include_line + "\n"
-    path.write_text(text)
-PY
-}
-
-move_singbox_reality_to_local() {
-  if [ ! -f "${SINGBOX_CONFIG}" ] || ! have_cmd sing-box; then
-    log_err "检测到 443 被 sing-box 占用，但未找到 sing-box 配置或命令，无法自动共用 443。"
-    exit 1
-  fi
-
-  if port_in_use "${SINGBOX_REALITY_LOCAL_PORT}" && ! port_owned_by "${SINGBOX_REALITY_LOCAL_PORT}" sing-box; then
-    log_err "本机 ${SINGBOX_REALITY_LOCAL_PORT} 已被占用，无法迁移 sing-box REALITY。"
-    ss -ltnp "( sport = :${SINGBOX_REALITY_LOCAL_PORT} )" 2>/dev/null || true
-    exit 1
-  fi
-
-  cp "${SINGBOX_CONFIG}" "${SINGBOX_CONFIG}.taobox-web-backup.$(date +%Y%m%d_%H%M%S)" || true
-  python3 - "${SINGBOX_CONFIG}" "${SINGBOX_REALITY_LOCAL_PORT}" <<'PY'
-import json
-import sys
-
-path, local_port = sys.argv[1], int(sys.argv[2])
-with open(path, "r", encoding="utf-8") as fh:
-    cfg = json.load(fh)
-
-changed = False
-found = False
-for inbound in cfg.get("inbounds", []):
-    tls = inbound.get("tls") or {}
-    reality = tls.get("reality") or {}
-    if inbound.get("type") == "vless" and inbound.get("listen_port") == 443 and reality.get("enabled"):
-        inbound["listen"] = "127.0.0.1"
-        inbound["listen_port"] = local_port
-        changed = True
-        found = True
-    elif inbound.get("type") == "vless" and inbound.get("listen_port") == local_port and reality.get("enabled"):
-        found = True
-
-if not found:
-    raise SystemExit("未找到 listen_port=443 的 sing-box REALITY vless 入站")
-
-if changed:
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-PY
-
-  sing-box check -c "${SINGBOX_CONFIG}"
-}
-
-should_use_singbox_stream_share() {
-  if port_in_use 443 && port_owned_by 443 sing-box; then
-    return 0
-  fi
-
-  if port_in_use "${SINGBOX_REALITY_LOCAL_PORT}" && port_owned_by "${SINGBOX_REALITY_LOCAL_PORT}" sing-box && \
-    [ -f /etc/nginx/stream.d/00-taobox-sni-router.conf ]; then
-    return 0
-  fi
-
-  return 1
-}
-
-proxy_conf_file() {
-  printf '/etc/nginx/conf.d/00-taobox-web-%s.conf' "$(safe_domain_name)"
-}
-
-write_http_proxy_config() {
-  local conf_file=""
-
-  conf_file="$(proxy_conf_file)"
-  mkdir -p /etc/nginx/conf.d
-
-  cat > "${conf_file}" <<NGINXEOF
-server {
-    listen 80;
-    listen [::]:80;
-    server_name ${WEB_DOMAIN};
-
-    location ^~ /.well-known/acme-challenge/ {
-        root ${ACME_WEBROOT};
-        default_type "text/plain";
-        try_files \$uri =404;
-    }
-
-    location / {
-        proxy_pass http://${WEB_UPSTREAM_HOST}:${WEB_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-}
-NGINXEOF
-}
-
-prepare_http_challenge_server() {
-  ensure_acme_webroot
-  nginx -t
-  systemctl enable --now nginx >/dev/null 2>&1 || true
-  systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx
-  open_firewall_port 80 tcp
-}
-
-append_internal_https_server() {
-  local conf_file=""
-
-  conf_file="$(proxy_conf_file)"
-  ensure_origin_cert
-
-  cat >> "${conf_file}" <<NGINXEOF
-
-server {
-    listen 127.0.0.1:${WEB_INTERNAL_HTTPS_PORT} ssl http2;
-    server_name ${WEB_DOMAIN};
-
-    ssl_certificate     ${WEB_ORIGIN_CERT};
-    ssl_certificate_key ${WEB_ORIGIN_KEY};
-
-    location / {
-        proxy_pass http://${WEB_UPSTREAM_HOST}:${WEB_UPSTREAM_PORT};
-        proxy_http_version 1.1;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-    }
-}
-NGINXEOF
-}
-
-write_stream_router() {
-  local safe_domain=""
-  local map_file=""
-  local migrated_map="/etc/nginx/stream-map.d/00-taobox-migrated.conf"
-
-  safe_domain="$(safe_domain_name)"
-  mkdir -p /etc/nginx/stream.d /etc/nginx/stream-map.d
-
-  if [ -f /etc/nginx/stream.d/00-taobox-sni-router.conf ]; then
-    awk '
-      $1 !~ /^(include|default)$/ && $2 ~ /^taobox_(komari|web)_https;$/ {
-        gsub(/;/, "", $1)
-        print $1 " taobox_web_https;"
-      }
-    ' /etc/nginx/stream.d/00-taobox-sni-router.conf | sort -u > "${migrated_map}.tmp" || true
-    if [ -s "${migrated_map}.tmp" ]; then
-      mv "${migrated_map}.tmp" "${migrated_map}"
-    else
-      rm -f "${migrated_map}.tmp"
-    fi
-  fi
-
-  map_file="/etc/nginx/stream-map.d/00-taobox-web-${safe_domain}.conf"
-  printf '%s %s;\n' "${WEB_DOMAIN}" "taobox_web_https" > "${map_file}"
-
-  cat > /etc/nginx/stream.d/00-taobox-sni-router.conf <<NGINXEOF
-stream {
-    map \$ssl_preread_server_name \$taobox_sni_backend {
-        include /etc/nginx/stream-map.d/*.conf;
-        default taobox_singbox_reality;
-    }
-
-    upstream taobox_singbox_reality {
-        server 127.0.0.1:${SINGBOX_REALITY_LOCAL_PORT};
-    }
-
-    upstream taobox_web_https {
-        server 127.0.0.1:${WEB_INTERNAL_HTTPS_PORT};
-    }
-
-    server {
-        listen 443;
-        listen [::]:443;
-        proxy_pass \$taobox_sni_backend;
-        ssl_preread on;
-    }
-}
-NGINXEOF
-}
-
-configure_stream_share() {
-  log "检测到 443 被 sing-box 占用，启用 Nginx stream SNI 分流。"
-  install_nginx_stream_module
-  ensure_nginx_stream_include
-  move_singbox_reality_to_local
-  if [ -f /etc/nginx/stream.d/00-taobox-sni-router.conf ]; then
-    systemctl restart sing-box
-  fi
-  prepare_http_challenge_server
-  append_internal_https_server
-  write_stream_router
-  nginx -t
-  systemctl restart sing-box
-  systemctl enable --now nginx >/dev/null 2>&1 || true
-  systemctl restart nginx
-  if [ "${WEB_CERT_IS_TRUSTED}" -eq 1 ]; then
-    ACCESS_URL="https://${WEB_DOMAIN}"
-  else
-    ACCESS_URL="http://${WEB_DOMAIN}"
-  fi
-  open_firewall_port 443 tcp
-}
-
-configure_direct_nginx() {
-  if ! nginx -t; then
-    log_err "Nginx 配置检测失败。"
-    exit 1
-  fi
-
-  systemctl enable --now nginx >/dev/null 2>&1 || true
-  systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx
-  open_firewall_port 80 tcp
-
-  if ! port_in_use 443 || port_owned_by 443 nginx; then
-    apt-get install -y certbot python3-certbot-nginx >/dev/null 2>&1 || true
-    if have_cmd certbot; then
-      if certbot --nginx -d "${WEB_DOMAIN}" --non-interactive --agree-tos --register-unsafely-without-email --redirect; then
-        ACCESS_URL="https://${WEB_DOMAIN}"
-        open_firewall_port 443 tcp
-      else
-        log_warn "证书申请失败，HTTP 反代仍可使用。"
-      fi
-    fi
-  elif port_in_use 443; then
-    log_warn "443 被非 Nginx/sing-box 服务占用，本次只启用 HTTP 反代。"
-    ss -ltnp "( sport = :443 )" 2>/dev/null || true
-  fi
-}
-
-register_proxy() {
-  if port_in_use 80 && ! port_owned_by 80 nginx; then
-    log_err "端口 80 已被非 Nginx 服务占用，无法共用 Nginx。"
-    ss -ltnp "( sport = :80 )" 2>/dev/null || true
-    exit 1
-  fi
-
-  install_gateway_dependencies
-  write_http_proxy_config
-
-  if should_use_singbox_stream_share; then
-    configure_stream_share
-  else
-    configure_direct_nginx
-  fi
-}
-
-write_result_file() {
-  [ -n "${WEB_RESULT_FILE}" ] || return 0
-  printf 'WEB_ACCESS_URL=%q\n' "${ACCESS_URL}" >> "${WEB_RESULT_FILE}"
-}
-
-register_proxy
-write_result_file
-
-log "Web 网关已注册: ${WEB_DOMAIN} -> ${WEB_UPSTREAM_HOST}:${WEB_UPSTREAM_PORT}"
-log "访问地址: ${ACCESS_URL}"
-EOF
-
-  if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}" "${app_slug}" "${app_name}" "${domain}" "${upstream_host}" "${upstream_port}" "${result_file}" || rc=$?
-  else
-    bash "${tmp_script}" "${app_slug}" "${app_name}" "${domain}" "${upstream_host}" "${upstream_port}" "${result_file}" || rc=$?
-  fi
-  rm -f "${tmp_script}"
-  return "${rc}"
-}
-
-register_shared_nginx_web_app() {
-  local app_slug="$1"
-  local app_name="$2"
-  local domain="$3"
-  local upstream_host="$4"
-  local upstream_port="$5"
-  local result_file="${6:-}"
-
-  domain="$(normalize_domain_input "${domain}")"
-  if ! is_valid_domain "${domain}"; then
-    err "${app_name} 域名格式无效。示例: app.example.com"
-    return 1
-  fi
-
-  if ! is_valid_port "${upstream_port}"; then
-    err "${app_name} 本机端口无效: ${upstream_port}"
-    return 1
-  fi
-
-  run_web_gateway_register_proxy \
-    "${app_slug}" \
-    "${app_name}" \
-    "${domain}" \
-    "${upstream_host}" \
-    "${upstream_port}" \
-    "${result_file}"
-}
-
-run_web_gateway_unregister_proxy() {
-  local app_name="$1"
-  local domain="${2:-}"
-  local upstream_port="${3:-}"
-  local root_cmd=""
-  local tmp_script=""
-  local rc=0
-
-  if ! root_cmd="$(sudo_prefix)"; then
-    err "需要 root 或 sudo 权限才能注销 Web 网关。"
-    return 1
-  fi
-
-  tmp_script="$(mktemp)"
-  cat > "${tmp_script}" <<'EOF'
-set -euo pipefail
-
-WEB_APP_NAME="${1:?missing app name}"
-WEB_DOMAIN="${2:-}"
-WEB_UPSTREAM_PORT="${3:-}"
-DOMAINS=()
-
-log() { printf '%s\n' "$*"; }
-log_warn() { printf '警告: %s\n' "$*" >&2; }
-
-safe_domain_name() {
-  printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'
-}
-
-append_domain() {
-  local domain="$1"
-  local existing=""
-
-  [ -n "${domain}" ] || return 0
-  for existing in "${DOMAINS[@]}"; do
-    [ "${existing}" = "${domain}" ] && return 0
-  done
-  DOMAINS+=("${domain}")
-}
-
-discover_domains_by_port() {
-  local conf_file=""
-  local domain=""
-
-  [ -n "${WEB_UPSTREAM_PORT}" ] || return 0
-  shopt -s nullglob
-  for conf_file in /etc/nginx/conf.d/00-taobox-web-*.conf; do
-    if grep -Eq "proxy_pass[[:space:]]+http://(127\.0\.0\.1|localhost):${WEB_UPSTREAM_PORT}([[:space:];/]|$)" "${conf_file}"; then
-      while IFS= read -r domain; do
-        append_domain "${domain}"
-      done < <(
-        awk '
-          /^[[:space:]]*server_name[[:space:]]+/ {
-            for (i = 2; i <= NF; i++) {
-              gsub(/;/, "", $i)
-              if ($i != "_" && $i !~ /^\$/) print $i
-            }
-          }
-        ' "${conf_file}"
-      )
-    fi
-  done
-  shopt -u nullglob
-}
-
-remove_domain_from_migrated_map() {
-  local domain="$1"
-  local migrated_map="/etc/nginx/stream-map.d/00-taobox-migrated.conf"
-  local tmp_file=""
-
-  [ -f "${migrated_map}" ] || return 0
-  tmp_file="$(mktemp)"
-  awk -v domain="${domain}" '$1 != domain { print }' "${migrated_map}" > "${tmp_file}"
-  if cmp -s "${tmp_file}" "${migrated_map}"; then
-    rm -f "${tmp_file}"
-  else
-    mv "${tmp_file}" "${migrated_map}"
-  fi
-}
-
-remove_gateway_for_domain() {
-  local domain="$1"
-  local safe_domain=""
-
-  safe_domain="$(safe_domain_name "${domain}")"
-  rm -f "/etc/nginx/conf.d/00-taobox-web-${safe_domain}.conf"
-  rm -f "/etc/nginx/stream-map.d/00-taobox-web-${safe_domain}.conf"
-  rm -f "/etc/nginx/stream-map.d/00-taobox-komari-${safe_domain}.conf"
-  rm -f "/etc/ssl/taobox-web/${safe_domain}.crt" "/etc/ssl/taobox-web/${safe_domain}.key"
-  remove_domain_from_migrated_map "${domain}"
-  log "已移除 Web 网关配置: ${domain}"
-}
-
-reload_nginx_if_available() {
-  if ! command -v nginx >/dev/null 2>&1; then
-    log_warn "当前系统没有 nginx 命令，已跳过 Nginx 重载。"
-    return 0
-  fi
-
-  if ! nginx -t; then
-    log_warn "Nginx 配置检测失败，未执行重载。请手动检查。"
-    return 1
-  fi
-
-  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx
-  else
-    nginx -s reload
-  fi
-}
-
-append_domain "${WEB_DOMAIN}"
-discover_domains_by_port
-
-if [ "${#DOMAINS[@]}" -eq 0 ]; then
-  log_warn "未找到 ${WEB_APP_NAME} 的 TaoBox Nginx 反代配置。"
-  exit 0
-fi
-
-for domain in "${DOMAINS[@]}"; do
-  remove_gateway_for_domain "${domain}"
-done
-reload_nginx_if_available
-EOF
-
-  if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}" "${app_name}" "${domain}" "${upstream_port}" || rc=$?
-  else
-    bash "${tmp_script}" "${app_name}" "${domain}" "${upstream_port}" || rc=$?
-  fi
-  rm -f "${tmp_script}"
-  return "${rc}"
-}
-
-unregister_shared_nginx_web_app() {
-  local app_name="$1"
-  local domain="${2:-}"
-  local upstream_port="${3:-}"
-
-  domain="$(normalize_domain_input "${domain}")"
-  if [ -n "${domain}" ] && ! is_valid_domain "${domain}"; then
-    err "${app_name} 域名格式无效。示例: app.example.com"
-    return 1
-  fi
-
-  if [ -n "${upstream_port}" ] && ! is_valid_port "${upstream_port}"; then
-    err "${app_name} 本机端口无效: ${upstream_port}"
-    return 1
-  fi
-
-  run_web_gateway_unregister_proxy "${app_name}" "${domain}" "${upstream_port}"
-}
-
-option_install_komari_server() {
-  local root_cmd=""
-  local tmp_script=""
-  local result_file=""
-  local komari_domain=""
-  local komari_access_url=""
-  local komari_initial_password=""
-  local rc=0
-
-  if ! root_cmd="$(sudo_prefix)"; then
-    err "需要 root 或 sudo 权限才能安装 Komari。"
-    return 1
-  fi
-
-  if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    case "${ID:-}" in
-      debian|ubuntu) ;;
-      *)
-        err "Komari 原生安装当前只支持 Debian / Ubuntu。"
-        return 1
-        ;;
-    esac
-  else
-    err "无法识别系统版本，已取消。"
-    return 1
-  fi
-
-  if ! read_app_domain "Komari" komari_domain; then
-    return 1
-  fi
-
-  say "即将安装 Komari 服务器监控："
-  say "- 安装方式: 官方原生二进制 + systemd"
-  say "- 监听地址: 127.0.0.1:25774"
-  say "- 反代方式: 共享宿主机 Nginx"
-  say "- 安装目录: /opt/komari"
-
-  tmp_script="$(mktemp)"
-  result_file="$(mktemp)"
-  cat > "${tmp_script}" <<'EOF'
-set -euo pipefail
-
-KOMARI_DOMAIN="${1:?missing domain}"
-KOMARI_RESULT_FILE="${2:-}"
-INSTALL_DIR="/opt/komari"
-DATA_DIR="/opt/komari"
-SERVICE_NAME="komari"
-BINARY_PATH="${INSTALL_DIR}/komari"
-LISTEN_HOST="127.0.0.1"
-LISTEN_PORT="25774"
-KOMARI_ADMIN_USERNAME="facker668"
-KOMARI_ADMIN_PASSWORD="wohenshuai"
-ACCESS_URL="http://${KOMARI_DOMAIN}"
-INITIAL_PASSWORD=""
-APT_UPDATED=0
-
-log() { printf '%s\n' "$*"; }
-log_warn() { printf '警告: %s\n' "$*" >&2; }
-log_err() { printf '错误: %s\n' "$*" >&2; }
-have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-apt_update_once() {
-  if [ "${APT_UPDATED}" -eq 0 ]; then
-    apt-get update
-    APT_UPDATED=1
-  fi
-}
-
-detect_arch() {
-  local arch=""
-  arch="$(uname -m)"
-  case "${arch}" in
-    x86_64) printf 'amd64' ;;
-    aarch64|arm64) printf 'arm64' ;;
-    i386|i686) printf '386' ;;
-    riscv64) printf 'riscv64' ;;
-    *)
-      log_err "不支持的架构: ${arch}"
-      exit 1
-      ;;
-  esac
-}
-
-cleanup_legacy_docker_komari() {
-  if have_cmd docker && docker info >/dev/null 2>&1; then
-    docker rm -f komari-caddy komari >/dev/null 2>&1 || true
-  fi
-}
-
-install_dependencies() {
-  apt_update_once
-  apt-get install -y ca-certificates curl python3
-}
-
-install_komari_binary() {
-  local arch=""
-  local file_name=""
-  local download_url=""
-  local tmp_binary=""
-
-  arch="$(detect_arch)"
-  file_name="komari-linux-${arch}"
-  download_url="https://github.com/komari-monitor/komari/releases/latest/download/${file_name}"
-  tmp_binary="$(mktemp)"
-
-  log "下载 Komari 官方原生二进制: ${download_url}"
-  if ! curl -fsSL -o "${tmp_binary}" "${download_url}"; then
-    rm -f "${tmp_binary}"
-    log_err "下载 Komari 二进制失败。"
-    exit 1
-  fi
-
-  mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
-  if [ -f "${BINARY_PATH}" ]; then
-    cp "${BINARY_PATH}" "${BINARY_PATH}.backup.$(date +%Y%m%d_%H%M%S)" || true
-  fi
-
-  install -m 0755 "${tmp_binary}" "${BINARY_PATH}"
-  rm -f "${tmp_binary}"
-}
-
-write_komari_service() {
-  cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<SERVICEEOF
-[Unit]
-Description=Komari Monitor Service
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=${BINARY_PATH} server -l ${LISTEN_HOST}:${LISTEN_PORT}
-WorkingDirectory=${DATA_DIR}
-Restart=always
-User=root
-
-[Install]
-WantedBy=multi-user.target
-SERVICEEOF
-
-  systemctl daemon-reload
-  systemctl enable --now "${SERVICE_NAME}.service"
-  sleep 5
-
-  if ! systemctl is-active --quiet "${SERVICE_NAME}.service"; then
-    log_err "Komari 服务启动失败，查看日志: journalctl -u ${SERVICE_NAME} -f"
-    exit 1
-  fi
-
-  INITIAL_PASSWORD="$(journalctl -u "${SERVICE_NAME}" --since "2 minutes ago" 2>/dev/null | grep "admin account created." | tail -n 1 | sed -e 's/.*admin account created.//' || true)"
-}
-
-set_komari_admin_credentials() {
-  if [ -z "${KOMARI_ADMIN_PASSWORD}" ]; then
-    return 0
-  fi
-
-  if (cd "${DATA_DIR}" && "${BINARY_PATH}" chpasswd -p "${KOMARI_ADMIN_PASSWORD}"); then
-    INITIAL_PASSWORD="Username: admin , Password: ${KOMARI_ADMIN_PASSWORD}"
-  else
-    log_warn "Komari 管理员密码设置失败，保留官方初始密码。"
-    return 0
-  fi
-
-  if have_cmd python3; then
-    if python3 - "${DATA_DIR}/data/komari.db" "${KOMARI_ADMIN_USERNAME}" <<'PY'
-import sqlite3
-import sys
-
-db_path, username = sys.argv[1], sys.argv[2]
-con = sqlite3.connect(db_path)
-try:
-    cur = con.cursor()
-    cur.execute("SELECT uuid, username FROM users ORDER BY created_at ASC LIMIT 1")
-    row = cur.fetchone()
-    if row and row[1] != username:
-        cur.execute("UPDATE users SET username = ?, updated_at = datetime('now') WHERE uuid = ?", (username, row[0]))
-        con.commit()
-finally:
-    con.close()
-PY
-    then
-      INITIAL_PASSWORD="Username: ${KOMARI_ADMIN_USERNAME} , Password: ${KOMARI_ADMIN_PASSWORD}"
-    else
-      log_warn "Komari 管理员用户名设置失败，用户名保持 admin。"
-    fi
-  fi
-
-  (cd "${DATA_DIR}" && "${BINARY_PATH}" permit-login) >/dev/null 2>&1 || true
-  systemctl restart "${SERVICE_NAME}.service"
-}
-
-install_update_timer() {
-  cat > /usr/local/sbin/taobox-komari-update <<'UPDATEEOF'
-#!/usr/bin/env bash
-set -euo pipefail
-
-INSTALL_DIR="/opt/komari"
-BINARY_PATH="${INSTALL_DIR}/komari"
-SERVICE_NAME="komari"
-
-log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
-
-detect_arch() {
-  case "$(uname -m)" in
-    x86_64) printf 'amd64' ;;
-    aarch64|arm64) printf 'arm64' ;;
-    i386|i686) printf '386' ;;
-    riscv64) printf 'riscv64' ;;
-    *) log "不支持的架构: $(uname -m)"; exit 0 ;;
-  esac
-}
-
-if ! command -v curl >/dev/null 2>&1; then
-  log "缺少 curl，跳过 Komari 更新。"
-  exit 0
-fi
-
-arch="$(detect_arch)"
-download_url="https://github.com/komari-monitor/komari/releases/latest/download/komari-linux-${arch}"
-tmp_binary="$(mktemp)"
-
-if ! curl -fsSL -o "${tmp_binary}" "${download_url}"; then
-  rm -f "${tmp_binary}"
-  log "下载 Komari 最新版本失败，保留当前版本。"
-  exit 0
-fi
-
-if [ -f "${BINARY_PATH}" ] && cmp -s "${tmp_binary}" "${BINARY_PATH}"; then
-  rm -f "${tmp_binary}"
-  log "Komari 已是最新版本。"
-  exit 0
-fi
-
-mkdir -p "${INSTALL_DIR}"
-if [ -f "${BINARY_PATH}" ]; then
-  cp "${BINARY_PATH}" "${BINARY_PATH}.backup.$(date +%Y%m%d_%H%M%S)" || true
-fi
-
-systemctl stop "${SERVICE_NAME}.service" >/dev/null 2>&1 || true
-install -m 0755 "${tmp_binary}" "${BINARY_PATH}"
-rm -f "${tmp_binary}"
-
-if systemctl start "${SERVICE_NAME}.service" && systemctl is-active --quiet "${SERVICE_NAME}.service"; then
-  log "Komari 已更新并重启。"
-  exit 0
-fi
-
-log "Komari 更新后启动失败，请检查: journalctl -u ${SERVICE_NAME} -f"
-exit 1
-UPDATEEOF
-
-  chmod +x /usr/local/sbin/taobox-komari-update
-
-  cat > /etc/systemd/system/taobox-komari-update.service <<'SERVICEEOF'
-[Unit]
-Description=TaoBox Komari native binary update
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/taobox-komari-update
-SERVICEEOF
-
-  cat > /etc/systemd/system/taobox-komari-update.timer <<'TIMEREOF'
-[Unit]
-Description=Run TaoBox Komari update weekly
-
-[Timer]
-OnCalendar=weekly
-RandomizedDelaySec=1h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-TIMEREOF
-
-  systemctl daemon-reload
-  systemctl enable --now taobox-komari-update.timer >/dev/null 2>&1 || true
-}
-
-write_result_file() {
-  [ -n "${KOMARI_RESULT_FILE}" ] || return 0
-  {
-    printf 'KOMARI_ACCESS_URL=%q\n' "${ACCESS_URL}"
-    printf 'KOMARI_INITIAL_PASSWORD=%q\n' "${INITIAL_PASSWORD}"
-  } > "${KOMARI_RESULT_FILE}"
-}
-
-if [ ! -d /run/systemd/system ]; then
-  log_err "当前环境未运行 systemd，无法使用 Komari 官方原生服务安装。"
-  exit 1
-fi
-
-install_dependencies
-cleanup_legacy_docker_komari
-install_komari_binary
-write_komari_service
-set_komari_admin_credentials
-install_update_timer
-write_result_file
-
-log "Komari 原生服务状态："
-systemctl --no-pager --full status komari.service | sed -n '1,8p' || true
-log "访问地址: ${ACCESS_URL}"
-EOF
-
-  if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}" "${komari_domain}" "${result_file}" || rc=$?
-  else
-    bash "${tmp_script}" "${komari_domain}" "${result_file}" || rc=$?
-  fi
-  rm -f "${tmp_script}"
-
-  if [ "${rc}" -ne 0 ]; then
-    rm -f "${result_file}"
-    err "Komari 安装失败。"
-    return "${rc}"
-  fi
-
-  if ! register_shared_nginx_web_app "komari" "Komari" "${komari_domain}" "127.0.0.1" "25774" "${result_file}"; then
-    rm -f "${result_file}"
-    err "Komari 已安装，但 Web 网关反代配置失败。"
-    return 1
-  fi
-
-  if [ -r "${result_file}" ]; then
-    # shellcheck disable=SC1090
-    . "${result_file}"
-    komari_access_url="${WEB_ACCESS_URL:-${KOMARI_ACCESS_URL:-}}"
-    komari_initial_password="${KOMARI_INITIAL_PASSWORD:-}"
-  fi
-  rm -f "${result_file}"
-
-  print_divider
-  ok "Komari 安装完成。"
-  printf '%s访问地址:%s %s%s%s\n' "${C_BOLD}" "${C_RESET}" "${C_CYAN}" "${komari_access_url:-http://${komari_domain}}" "${C_RESET}"
-  if [ -n "${komari_initial_password}" ]; then
-    printf '%s初始登录信息（仅显示一次）:%s %s%s%s\n' "${C_BOLD}" "${C_RESET}" "${C_YELLOW}" "${komari_initial_password}" "${C_RESET}"
-  else
-    warn "未获取到初始密码；如果是重装并保留数据，这是正常的。可查看: journalctl -u komari -n 80"
-  fi
-  printf '%s服务管理:%s %ssystemctl status komari%s\n' "${C_BOLD}" "${C_RESET}" "${C_CYAN}" "${C_RESET}"
-  printf '%s每周自动升级:%s %ssystemctl list-timers taobox-komari-update.timer%s\n' "${C_BOLD}" "${C_RESET}" "${C_CYAN}" "${C_RESET}"
-  print_divider
-}
-
-option_upgrade_komari_server() {
-  local root_cmd=""
-  local rc=0
-
-  if ! root_cmd="$(sudo_prefix)"; then
-    err "需要 root 或 sudo 权限才能升级 Komari。"
-    return 1
-  fi
-
-  if [ ! -x /opt/komari/komari ]; then
-    err "未发现已安装的 Komari，请先选择“安装 / 重装 Komari”。"
-    return 1
-  fi
-
-  if [ ! -x /usr/local/sbin/taobox-komari-update ]; then
-    err "当前 Komari 没有 TaoBox 更新组件，请先选择“安装 / 重装 Komari”补齐更新任务。"
-    return 1
-  fi
-
-  say "正在检查 Komari 最新版本..."
-  if [ -n "${root_cmd}" ]; then
-    "${root_cmd}" /usr/local/sbin/taobox-komari-update || rc=$?
-  else
-    /usr/local/sbin/taobox-komari-update || rc=$?
-  fi
-
-  if [ "${rc}" -eq 0 ]; then
-    ok "Komari 升级检查完成。"
-  else
-    err "Komari 升级失败，请检查: journalctl -u komari -n 80 --no-pager"
-  fi
-  return "${rc}"
-}
-
-option_uninstall_komari_server() {
-  local root_cmd=""
-  local tmp_script=""
-  local komari_domain=""
-  local confirm=""
-  local rc=0
-
-  if ! root_cmd="$(sudo_prefix)"; then
-    err "需要 root 或 sudo 权限才能卸载 Komari。"
-    return 1
-  fi
-
-  prompt_read -p "请输入 Komari 域名（留空自动查找 25774 反代）: " komari_domain
-  komari_domain="$(normalize_domain_input "${komari_domain}")"
-  if [ -n "${komari_domain}" ] && ! is_valid_domain "${komari_domain}"; then
-    err "Komari 域名格式无效。示例: komari.example.com"
-    return 1
-  fi
-
-  warn "即将卸载 Komari："
-  say "- 停止并删除 komari.service"
-  say "- 删除每周自动升级 taobox-komari-update.timer"
-  say "- 删除 /opt/komari（包含 Komari 数据）"
-  if [ -n "${komari_domain}" ]; then
-    say "- 删除 ${komari_domain} 的 TaoBox Nginx 反代配置"
-  else
-    say "- 自动查找并删除指向 127.0.0.1:25774 的 TaoBox Nginx 反代配置"
-  fi
-  prompt_read -p "确认卸载 Komari？[y/N]: " confirm
-  case "${confirm}" in
-    y|Y) ;;
-    *)
-      warn "已取消。"
-      return 0
-      ;;
-  esac
-
-  tmp_script="$(mktemp)"
-  cat > "${tmp_script}" <<'EOF'
-set -euo pipefail
-
-log() { printf '%s\n' "$*"; }
-log_warn() { printf '警告: %s\n' "$*" >&2; }
-
-if [ -d /run/systemd/system ]; then
-  systemctl disable --now komari.service >/dev/null 2>&1 || true
-  systemctl disable --now taobox-komari-update.timer >/dev/null 2>&1 || true
-  systemctl stop taobox-komari-update.service >/dev/null 2>&1 || true
-else
-  log_warn "当前环境未运行 systemd，已跳过 systemd 停止步骤。"
-fi
-
-rm -f /etc/systemd/system/komari.service
-rm -f /etc/systemd/system/taobox-komari-update.service
-rm -f /etc/systemd/system/taobox-komari-update.timer
-rm -f /usr/local/sbin/taobox-komari-update
-
-if [ -d /run/systemd/system ]; then
-  systemctl daemon-reload || true
-  systemctl reset-failed >/dev/null 2>&1 || true
-fi
-
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  docker rm -f komari-caddy komari >/dev/null 2>&1 || true
-fi
-
-rm -rf /opt/komari
-log "Komari 服务、更新任务和 /opt/komari 已移除。"
-EOF
-
-  if [ -n "${root_cmd}" ]; then
-    ${root_cmd} bash "${tmp_script}" || rc=$?
-  else
-    bash "${tmp_script}" || rc=$?
-  fi
-  rm -f "${tmp_script}"
-
-  if [ "${rc}" -ne 0 ]; then
-    err "Komari 卸载失败。"
-    return "${rc}"
-  fi
-
-  if ! unregister_shared_nginx_web_app "Komari" "${komari_domain}" "25774"; then
-    warn "Komari 已卸载，但 Web 网关清理可能未完成。请检查 /etc/nginx/conf.d 和 /etc/nginx/stream-map.d。"
-    return 1
-  fi
-
-  print_divider
-  ok "Komari 卸载完成。"
-  print_divider
 }
 
 realm_release_target() {
@@ -3598,44 +2478,104 @@ option_allow_common_ports() {
 option_allow_custom_port() {
   local port=""
   local proto=""
-  prompt_read -p "端口号: " port
-  if [ -z "${port}" ]; then
-    warn "端口号不能为空。"
-    return 0
+  prompt_read -p "端口号 (1-65535): " port
+  if ! is_valid_port "${port}"; then
+    err "端口号无效，必须是 1-65535 的整数。"
+    return 1
   fi
-  prompt_read -p "协议 [tcp]: " proto
+  prompt_read -p "协议 [tcp/udp/both，默认 tcp]: " proto
   proto="${proto:-tcp}"
-  allow_firewall_port "${port}" "${proto}"
+  case "${proto}" in
+    tcp|TCP)
+      allow_firewall_port "${port}" tcp
+      ;;
+    udp|UDP)
+      allow_firewall_port "${port}" udp
+      ;;
+    both|BOTH)
+      allow_firewall_port "${port}" tcp
+      allow_firewall_port "${port}" udp
+      ;;
+    *)
+      err "无效协议: ${proto}，仅支持 tcp、udp 或 both。"
+      return 1
+      ;;
+  esac
 }
 
 option_update_toolbox() {
   local jshook=""
   local tmp_script=""
+  local api_url=""
+  local raw_url=""
+  local download_ok=0
+  local download_tool=""
 
   jshook="$(get_effective_jshook)"
+  api_url="https://api.github.com/repos/${REPO_SLUG}/contents/bootstrap-vps.sh?ref=main&ts=$(date +%s)"
+  raw_url="https://raw.githubusercontent.com/${REPO_SLUG}/main/bootstrap-vps.sh?ts=$(date +%s)"
 
   tmp_script="$(mktemp)"
   if have_cmd curl; then
-    curl -fsSL \
+    download_tool="curl"
+    if curl -fsSL \
       -H "Accept: application/vnd.github.raw" \
       -H "Cache-Control: no-cache" \
       -H "jshook: ${jshook}" \
-      "https://api.github.com/repos/${REPO_SLUG}/contents/bootstrap-vps.sh?ref=main&ts=$(date +%s)" \
-      -o "${tmp_script}"
+      "${api_url}" -o "${tmp_script}"; then
+      download_ok=1
+    fi
   elif have_cmd wget; then
-    wget -qO "${tmp_script}" \
+    download_tool="wget"
+    if wget -qO "${tmp_script}" \
       --header="Accept: application/vnd.github.raw" \
       --header="Cache-Control: no-cache" \
       --header="jshook: ${jshook}" \
-      "https://api.github.com/repos/${REPO_SLUG}/contents/bootstrap-vps.sh?ref=main&ts=$(date +%s)"
+      "${api_url}"; then
+      download_ok=1
+    fi
   else
     err "需要 curl 或 wget 其中一个命令。"
     rm -f "${tmp_script}"
     return 1
   fi
 
+  if [ "${download_ok}" -eq 1 ]; then
+    if [ ! -s "${tmp_script}" ] || ! bash -n "${tmp_script}" >/dev/null 2>&1; then
+      warn "GitHub API 返回的更新脚本无效，改用 raw 地址重试。"
+      download_ok=0
+    fi
+  fi
+
+  if [ "${download_ok}" -ne 1 ]; then
+    if [ "${download_tool}" = "curl" ]; then
+      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${raw_url}" -o "${tmp_script}"; then
+        download_ok=1
+      fi
+    else
+      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${raw_url}"; then
+        download_ok=1
+      fi
+    fi
+    if [ "${download_ok}" -eq 1 ]; then
+      if [ ! -s "${tmp_script}" ] || ! bash -n "${tmp_script}" >/dev/null 2>&1; then
+        download_ok=0
+      fi
+    fi
+  fi
+
+  if [ "${download_ok}" -ne 1 ]; then
+    rm -f "${tmp_script}"
+    err "工具箱更新脚本下载或语法校验失败，未覆盖本地文件。"
+    return 1
+  fi
+
   chmod +x "${tmp_script}"
-  bash "${tmp_script}" --no-run --target "${SCRIPT_PATH}"
+  if ! bash "${tmp_script}" --no-run --target "${SCRIPT_PATH}"; then
+    rm -f "${tmp_script}"
+    err "工具箱更新执行失败。"
+    return 1
+  fi
   rm -f "${tmp_script}"
   ok "工具箱已更新到最新版本。"
   say "正在重新打开工具箱..."
@@ -3645,12 +2585,14 @@ option_update_toolbox() {
 option_uninstall_toolbox() {
   local jshook=""
   local tmp_script=""
-  local uninstall_url="https://raw.githubusercontent.com/${REPO_SLUG}/main/scripts/uninstall-taobox.sh"
+  local api_url="https://api.github.com/repos/${REPO_SLUG}/contents/scripts/uninstall-taobox.sh?ref=main&ts=$(date +%s)"
+  local raw_url="https://raw.githubusercontent.com/${REPO_SLUG}/main/scripts/uninstall-taobox.sh?ts=$(date +%s)"
   local download_ok=0
+  local download_tool=""
   local rc=0
 
   warn "卸载只会删除 TaoBox 菜单、快捷命令和 TaoBox PATH 配置。"
-  say "Docker、NPM、Realm、VLESS、证书及其他业务数据都会保留。"
+  say "Docker、NPM、Realm、多协议节点、证书及其他业务数据都会保留。"
   prompt_read -p "确认卸载 TaoBox？[y/N]: " confirm
   case "${confirm}" in
     y|Y|yes|YES) ;;
@@ -3660,16 +2602,49 @@ option_uninstall_toolbox() {
   jshook="$(get_effective_jshook)"
   tmp_script="$(mktemp)"
   if have_cmd curl; then
-    if curl -fsSL -H "jshook: ${jshook}" "${uninstall_url}" -o "${tmp_script}"; then
+    download_tool="curl"
+    if curl -fsSL \
+      -H "Accept: application/vnd.github.raw" \
+      -H "Cache-Control: no-cache" \
+      -H "jshook: ${jshook}" \
+      "${api_url}" -o "${tmp_script}"; then
       download_ok=1
     fi
   elif have_cmd wget; then
-    if wget -qO "${tmp_script}" --header="jshook: ${jshook}" "${uninstall_url}"; then
+    download_tool="wget"
+    if wget -qO "${tmp_script}" \
+      --header="Accept: application/vnd.github.raw" \
+      --header="Cache-Control: no-cache" \
+      --header="jshook: ${jshook}" \
+      "${api_url}"; then
       download_ok=1
     fi
   fi
 
-  if [ "${download_ok}" -ne 1 ] || [ ! -s "${tmp_script}" ] || ! bash -n "${tmp_script}"; then
+  if [ "${download_ok}" -eq 1 ]; then
+    if [ ! -s "${tmp_script}" ] || ! bash -n "${tmp_script}" >/dev/null 2>&1; then
+      download_ok=0
+    fi
+  fi
+
+  if [ "${download_ok}" -ne 1 ] && [ -n "${download_tool}" ]; then
+    if [ "${download_tool}" = "curl" ]; then
+      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${raw_url}" -o "${tmp_script}"; then
+        download_ok=1
+      fi
+    else
+      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${raw_url}"; then
+        download_ok=1
+      fi
+    fi
+    if [ "${download_ok}" -eq 1 ]; then
+      if [ ! -s "${tmp_script}" ] || ! bash -n "${tmp_script}" >/dev/null 2>&1; then
+        download_ok=0
+      fi
+    fi
+  fi
+
+  if [ "${download_ok}" -ne 1 ]; then
     rm -f "${tmp_script}"
     err "卸载脚本下载或校验失败。"
     return 1
@@ -3718,11 +2693,14 @@ get_linux_codename() {
     lsb_release -sc 2>/dev/null && return 0
   fi
   if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    if [ -n "${VERSION_CODENAME:-}" ]; then
-      printf '%s\n' "${VERSION_CODENAME}"
-      return 0
-    fi
+    (
+      . /etc/os-release
+      if [ -n "${VERSION_CODENAME:-}" ]; then
+        printf '%s\n' "${VERSION_CODENAME}"
+        exit 0
+      fi
+      exit 1
+    ) && return 0
   fi
   return 1
 }
@@ -3787,15 +2765,28 @@ option_show_top_processes() {
 }
 
 option_show_common_service_status() {
-  local services="ssh sshd nginx docker xray hysteria-server hysteria"
+  local services="ssh sshd nginx docker sing-box realm xray hysteria-server hysteria cloudflared"
   local svc=""
+  local state=""
+  local found=0
 
   if have_cmd systemctl; then
+    say "${C_BOLD}${C_CYAN}常见服务状态${C_RESET}"
+    print_divider
     for svc in ${services}; do
       if systemctl list-unit-files 2>/dev/null | awk '{print $1}' | grep -qx "${svc}.service"; then
-        printf '%-18s %s\n' "${svc}" "$(systemctl is-active "${svc}" 2>/dev/null || printf 'unknown')"
+        found=1
+        state="$(systemctl is-active "${svc}" 2>/dev/null || printf 'unknown')"
+        case "${state}" in
+          active) printf '  %-18s %s%s%s\n' "${svc}" "${C_GREEN}" "${state}" "${C_RESET}" ;;
+          failed|inactive) printf '  %-18s %s%s%s\n' "${svc}" "${C_RED}" "${state}" "${C_RESET}" ;;
+          *) printf '  %-18s %s%s%s\n' "${svc}" "${C_YELLOW}" "${state}" "${C_RESET}" ;;
+        esac
       fi
     done
+    if [ "${found}" -eq 0 ]; then
+      warn "未检测到列表中的常见 systemd 服务。"
+    fi
   else
     warn "当前系统没有 systemctl，无法统一查询服务状态。"
   fi
@@ -4291,15 +3282,26 @@ run_dd_reinstall_system() {
   fi
 
   tmp_file="$(mktemp)"
+  local dl_ok=0
   if have_cmd curl; then
-    curl -fsSL --retry 3 --connect-timeout 10 -H "jshook: ${jshook}" \
-      "${reinstall_url}?ts=$(date +%s)" -o "${tmp_file}"
+    if curl -fsSL --retry 3 --connect-timeout 10 -H "jshook: ${jshook}" \
+      "${reinstall_url}?ts=$(date +%s)" -o "${tmp_file}"; then
+      dl_ok=1
+    fi
   elif have_cmd wget; then
-    wget --no-check-certificate --tries=3 --timeout=20 -qO "${tmp_file}" \
-      --header="jshook: ${jshook}" "${reinstall_url}?ts=$(date +%s)"
+    if wget --tries=3 --timeout=20 -qO "${tmp_file}" \
+      --header="jshook: ${jshook}" "${reinstall_url}?ts=$(date +%s)"; then
+      dl_ok=1
+    fi
   else
     err "需要 curl 或 wget 其中一个命令。"
     rm -f "${tmp_file}"
+    return 1
+  fi
+
+  if [ "${dl_ok}" -ne 1 ] || [ ! -s "${tmp_file}" ] || ! bash -n "${tmp_file}" >/dev/null 2>&1; then
+    rm -f "${tmp_file}"
+    err "DD 重装脚本下载或语法校验失败，已停止执行。"
     return 1
   fi
 
@@ -4310,6 +3312,7 @@ run_dd_reinstall_system() {
   else
     run_with_tty bash "${tmp_file}" "${reinstall_args[@]}" || reinstall_rc=$?
   fi
+  rm -f "${tmp_file}"
   if [ "${reinstall_rc}" -ne 0 ]; then
     err "DD 重装脚本执行失败（退出码 ${reinstall_rc}），不会自动重启。"
     return "${reinstall_rc}"
@@ -4353,15 +3356,15 @@ dd_reinstall_menu_loop() {
     menu_item "6" "Windows 11"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择 [2]: " choice
+    prompt_read -p "请输入你的选择 [0 返回]: " choice || return 0
     printf '\n'
-    case "${choice:-2}" in
-      1) run_dd_reinstall_system "debian" "12"; continue ;;
-      2) run_dd_reinstall_system "debian" "13"; continue ;;
-      3) run_dd_reinstall_system "ubuntu" "22.04"; continue ;;
-      4) run_dd_reinstall_system "ubuntu" "24.04"; continue ;;
-      5) run_dd_reinstall_system "windows" "10"; continue ;;
-      6) run_dd_reinstall_system "windows" "11"; continue ;;
+    case "${choice:-0}" in
+      1) run_dd_reinstall_system "debian" "12" || true ;;
+      2) run_dd_reinstall_system "debian" "13" || true ;;
+      3) run_dd_reinstall_system "ubuntu" "22.04" || true ;;
+      4) run_dd_reinstall_system "ubuntu" "24.04" || true ;;
+      5) run_dd_reinstall_system "windows" "10" || true ;;
+      6) run_dd_reinstall_system "windows" "11" || true ;;
       0) return 0 ;;
       *) warn "无效选项，请重新输入。" ;;
     esac
@@ -4488,15 +3491,15 @@ print_toolbox_menu() {
   clear 2>/dev/null || true
   print_logo
   print_section_title "主菜单"
-  say "  密码登录 : $(password_status_text)"
-  say "  公钥条数 : $(count_authorized_keys)"
+  say "  密码登录 : $(password_status_text)    公钥条数 : $(count_authorized_keys)"
+  say "  多协议   : $(get_singbox_summary)    到期关机 : $(get_auto_shutdown_summary)"
   print_divider
   menu_item "1" "SSH 登录管理"
-  menu_item "2" "多协议脚本"
+  menu_item "2" "多协议脚本（sing-box · 全架构）"
   menu_item "3" "Docker + NPM 安装 / 容器管理"
   menu_item "4" "端口转发 / Realm"
-  menu_item "5" "网络工具 / BBR"
-  menu_item "6" "系统工具 / DD"
+  menu_item "5" "网络工具 / BBR / 防火墙"
+  menu_item "6" "系统工具 / 清理 / DD"
   menu_item "7" "更新工具箱"
   menu_item "8" "卸载 TaoBox（保留业务数据）"
   menu_exit_item
@@ -4518,10 +3521,10 @@ docker_npm_menu_loop() {
     menu_item "5" "Docker 镜像 / 空间清理"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) option_run_npm_docker || true; pause ;;
+      1) option_run_npm_docker || true ;;
       2) option_docker_status || true; pause ;;
       3) npm_menu_loop ;;
       4) docker_menu_loop ;;
@@ -4549,7 +3552,7 @@ npm_menu_loop() {
     menu_item "7" "备份 NPM 配置、数据和证书"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
       1) option_npm_status || true ;;
@@ -4587,7 +3590,7 @@ docker_menu_loop() {
     menu_item "12" "重启全部运行中容器"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
       1) option_docker_list_all || true ;;
@@ -4626,7 +3629,7 @@ docker_storage_menu_loop() {
     menu_item "7" "深度 system prune -a（不删数据卷）"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
       1) option_docker_disk_usage || true ;;
@@ -4649,6 +3652,7 @@ realm_menu_loop() {
     clear 2>/dev/null || true
     print_logo
     print_section_title "端口转发 / Realm"
+    say "  当前状态: $(get_realm_summary)    规则总数: $(realm_rules_record_count)"
     print_divider
     menu_item "1" "安装 / 更新 Realm"
     menu_item "2" "添加转发规则"
@@ -4660,7 +3664,7 @@ realm_menu_loop() {
     menu_item "8" "卸载 Realm"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
       1) option_install_realm || true ;;
@@ -4683,7 +3687,8 @@ firewall_menu_loop() {
   while true; do
     clear 2>/dev/null || true
     print_logo
-    print_section_title "常用端口放行"
+    print_section_title "防火墙与常用端口放行"
+    say "  当前状态: $(get_firewall_summary)"
     print_divider
     menu_item "1" "放行 SSH (22/tcp)"
     menu_item "2" "放行 HTTP (80/tcp)"
@@ -4693,15 +3698,15 @@ firewall_menu_loop() {
     menu_item "6" "查看防火墙状态"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) allow_firewall_port 22 tcp ;;
-      2) allow_firewall_port 80 tcp ;;
-      3) allow_firewall_port 443 tcp ;;
-      4) option_allow_common_ports ;;
-      5) option_allow_custom_port ;;
-      6) option_firewall_status ;;
+      1) allow_firewall_port 22 tcp || true ;;
+      2) allow_firewall_port 80 tcp || true ;;
+      3) allow_firewall_port 443 tcp || true ;;
+      4) option_allow_common_ports || true ;;
+      5) option_allow_custom_port || true ;;
+      6) option_firewall_status || true ;;
       0) return 0 ;;
       *) warn "无效选项，请重新输入。" ;;
     esac
@@ -4714,7 +3719,8 @@ network_menu_loop() {
   while true; do
     clear 2>/dev/null || true
     print_logo
-    print_section_title "网络工具"
+    print_section_title "网络工具 / BBR / 防火墙"
+    say "  拥塞控制: $(get_bbr_summary) ($(get_xanmod_summary))    防火墙: $(get_firewall_summary)"
     print_divider
     menu_item "1" "普通内核启用 BBR"
     menu_item "2" "普通内核查看 BBR 状态"
@@ -4727,51 +3733,27 @@ network_menu_loop() {
     menu_item "9" "安装 XanMod 内核 (BBRv3)"
     menu_item "10" "查看 XanMod / BBRv3 状态"
     menu_item "11" "NodeQuality 综合测评"
+    menu_item "12" "防火墙与常用端口放行"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) option_enable_bbr ;;
-      2) option_bbr_info ;;
-      3) option_run_bbr_direct_optimize ;;
-      4) option_run_nexttrace ;;
-      5) option_ping_test ;;
-      6) option_trace_test ;;
-      7) option_show_ip_route ;;
-      8) option_run_warp ;;
-      9) option_install_xanmod ;;
-      10) option_xanmod_info ;;
-      11) option_run_nodequality ;;
+      1) option_enable_bbr || true; pause ;;
+      2) option_bbr_info || true; pause ;;
+      3) option_run_bbr_direct_optimize || true ;;
+      4) option_run_nexttrace || true ;;
+      5) option_ping_test || true; pause ;;
+      6) option_trace_test || true; pause ;;
+      7) option_show_ip_route || true; pause ;;
+      8) option_run_warp || true ;;
+      9) option_install_xanmod || true; pause ;;
+      10) option_xanmod_info || true; pause ;;
+      11) option_run_nodequality || true ;;
+      12) firewall_menu_loop ;;
       0) return 0 ;;
-      *) warn "无效选项，请重新输入。" ;;
+      *) warn "无效选项，请重新输入。"; pause ;;
     esac
-    pause
-  done
-}
-
-komari_menu_loop() {
-  local choice=""
-  while true; do
-    clear 2>/dev/null || true
-    print_logo
-    print_section_title "Komari 服务器监控"
-    print_divider
-    menu_item "1" "安装 / 重装 Komari"
-    menu_item "2" "卸载 Komari"
-    menu_item "3" "升级 Komari"
-    menu_back_item
-    print_divider
-    prompt_read -p "请输入你的选择: " choice
-    printf '\n'
-    case "${choice}" in
-      1) option_install_komari_server ;;
-      2) option_uninstall_komari_server ;;
-      3) option_upgrade_komari_server ;;
-      0) return 0 ;;
-      *) warn "无效选项，请重新输入。" ;;
-    esac
-    pause
   done
 }
 
@@ -4781,7 +3763,8 @@ auto_shutdown_menu_loop() {
     clear 2>/dev/null || true
     print_logo
     print_section_title "VPS 到期关机"
-    say "设置一个到期时间，到点后由 systemd 自动关闭 VPS。"
+    say "  当前计划: $(get_auto_shutdown_summary)"
+    say "  设置一个到期时间，到点后由 systemd 自动关闭 VPS。"
     print_divider
     menu_item "1" "设置到期时间"
     menu_item "2" "增加 1 个月"
@@ -4790,14 +3773,14 @@ auto_shutdown_menu_loop() {
     menu_item "5" "取消自动关机"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) option_auto_shutdown_set_expiry ;;
-      2) option_auto_shutdown_add_month ;;
-      3) option_auto_shutdown_modify_expiry ;;
-      4) option_auto_shutdown_view ;;
-      5) option_auto_shutdown_cancel ;;
+      1) option_auto_shutdown_set_expiry || true ;;
+      2) option_auto_shutdown_add_month || true ;;
+      3) option_auto_shutdown_modify_expiry || true ;;
+      4) option_auto_shutdown_view || true ;;
+      5) option_auto_shutdown_cancel || true ;;
       0) return 0 ;;
       *) warn "无效选项，请重新输入。" ;;
     esac
@@ -4810,35 +3793,37 @@ system_tools_menu_loop() {
   while true; do
     clear 2>/dev/null || true
     print_logo
-    print_section_title "系统工具"
+    print_section_title "系统工具 / 清理 / DD"
+    say "  到期关机: $(get_auto_shutdown_summary)"
     print_divider
-    menu_item "1" "查看监听端口"
-    menu_item "2" "查看高占用进程"
-    menu_item "3" "查看常见服务状态"
-    menu_item "4" "重启 SSH 服务"
-    menu_item "5" "查看最近登录"
-    menu_item "6" "重启服务器"
-    menu_item "7" "DD 重装系统（危险）"
-    menu_item "8" "Komari 服务器监控"
-    menu_item "9" "VPS 到期关机"
+    menu_item "1" "系统信息总览（内存 / 磁盘 / 端口）"
+    menu_item "2" "查看监听端口"
+    menu_item "3" "查看高占用进程"
+    menu_item "4" "查看常见服务状态"
+    menu_item "5" "系统清理（包缓存 / 无用依赖 / 日志）"
+    menu_item "6" "重启 SSH 服务"
+    menu_item "7" "查看最近登录"
+    menu_item "8" "VPS 到期关机"
+    menu_item "9" "重启服务器"
+    menu_item "10" "DD 重装系统（危险）"
     menu_back_item
     print_divider
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) option_show_listening_ports ;;
-      2) option_show_top_processes ;;
-      3) option_show_common_service_status ;;
-      4) option_restart_ssh_service ;;
-      5) option_recent_logins ;;
-      6) option_reboot_server ;;
-      7) dd_reinstall_menu_loop ;;
-      8) komari_menu_loop ;;
-      9) auto_shutdown_menu_loop ;;
+      1) option_show_system_info || true; pause ;;
+      2) option_show_listening_ports || true; pause ;;
+      3) option_show_top_processes || true; pause ;;
+      4) option_show_common_service_status || true; pause ;;
+      5) option_system_cleanup || true; pause ;;
+      6) option_restart_ssh_service || true; pause ;;
+      7) option_recent_logins || true; pause ;;
+      8) auto_shutdown_menu_loop ;;
+      9) option_reboot_server || true; pause ;;
+      10) dd_reinstall_menu_loop ;;
       0) return 0 ;;
-      *) warn "无效选项，请重新输入。" ;;
+      *) warn "无效选项，请重新输入。"; pause ;;
     esac
-    pause
   done
 }
 
@@ -4846,18 +3831,18 @@ ssh_menu_loop() {
   local choice=""
   while true; do
     print_ssh_menu
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || return 0
     printf '\n'
     case "${choice}" in
-      1) option_generate_keypair ;;
-      2) option_manual_key ;;
-      3) option_import_github ;;
-      4) option_import_url ;;
-      5) option_edit_authorized_keys ;;
-      6) option_view_local_keys ;;
-      7) option_view_authorized_keys ;;
-      8) option_disable_password_login ;;
-      9) option_enable_password_login ;;
+      1) option_generate_keypair || true ;;
+      2) option_manual_key || true ;;
+      3) option_import_github || true ;;
+      4) option_import_url || true ;;
+      5) option_edit_authorized_keys || true ;;
+      6) option_view_local_keys || true ;;
+      7) option_view_authorized_keys || true ;;
+      8) option_disable_password_login || true ;;
+      9) option_enable_password_login || true ;;
       0) return 0 ;;
       *) warn "无效选项，请重新输入。" ;;
     esac
@@ -4869,24 +3854,26 @@ main_loop() {
   local choice=""
   while true; do
     print_toolbox_menu
-    prompt_read -p "请输入你的选择: " choice
+    prompt_read -p "请输入你的选择: " choice || exit 0
     printf '\n'
     case "${choice}" in
       1) ssh_menu_loop ;;
-      2) option_run_vless_project ;;
+      2) option_run_vless_project || true ;;
       3) docker_npm_menu_loop ;;
       4) realm_menu_loop ;;
       5) network_menu_loop ;;
       6) system_tools_menu_loop ;;
-      7) option_update_toolbox ;;
-      8) option_uninstall_toolbox ;;
+      7) option_update_toolbox || true; pause ;;
+      8) option_uninstall_toolbox || true; pause ;;
       0) exit 0 ;;
       *) warn "无效选项，请重新输入。"; pause ;;
     esac
   done
 }
 
-main_loop
+if [ "${TAOBOX_LIB_ONLY:-0}" != "1" ]; then
+  main_loop
+fi
 MENU
   chmod +x "${TARGET_PATH}"
 }

@@ -6,7 +6,7 @@ TaoBox 是一个面向 VPS 的一体化命令行工具箱，入口脚本会安�
 
 ## 当前版本
 
-- TaoBox VPS Toolbox：`v0.16.8`
+- TaoBox VPS Toolbox：`v0.17.0`
 - TaoBox Speed：`v1.0.0-taobox.6`
 - 默认安装路径：`~/ssh-key-menu.sh`
 - 默认快捷命令：`f`
@@ -118,11 +118,11 @@ curl -fsSL -H "jshook: ${JSHOOK:-123}" \
 
 ```text
 1. SSH 登录管理
-2. 多协议脚本
+2. 多协议脚本（sing-box · 全架构）
 3. Docker + NPM 安装 / 容器管理
 4. 端口转发 / Realm
-5. 网络工具 / BBR
-6. 系统工具 / DD
+5. 网络工具 / BBR / 防火墙
+6. 系统工具 / 清理 / DD
 7. 更新工具箱
 8. 卸载 TaoBox（保留业务数据）
 0. 退出
@@ -150,7 +150,7 @@ curl -fsSL -H "jshook: ${JSHOOK:-123}" \
 2. 新开一个 SSH 会话确认公钥能登录
 3. 再关闭密码登录
 
-### 2. 多协议脚本
+### 2. 多协议脚本（sing-box · 全架构）
 
 菜单 2 直接对接独立上游项目：
 
@@ -166,7 +166,7 @@ TaoBox 不再复制上游 `dist` 安装、sidecar 判断或固定版本回退逻
 - 上游脚本退出后返回 TaoBox，不会替换或终止工具箱进程
 - 仍会刷新旧的 `/usr/local/bin/vless-xhttp-reality-self.sh` 兼容入口
 
-当前上游安装器要求 root、Linux amd64；以后若上游调整支持范围，菜单 2 会自动跟随。
+当前上游已升级为统一 `sing-box` 核心，原生支持 Linux `amd64` / `arm64` / `armv7`，包含 VLESS+REALITY（含并发 SNI 测速优选）、Hysteria2、AnyTLS、Shadowsocks-2022、Cloudflare Argo 隧道（Quick / Named）、SOCKS5、链式代理与 L2TP/IPsec；后续上游更新后菜单 2 会自动跟随。
 
 ### 3. Docker + NPM 安装 / 容器管理
 
@@ -219,7 +219,7 @@ Nginx Proxy Manager 安装脚本来自：
 - 删除规则或卸载 Realm 时不会自动删除防火墙放行项，避免误伤共用相同端口的其他服务。
 - 检测到非 TaoBox 管理的 `/etc/systemd/system/realm.service` 或未标记的现有 Realm 二进制时，不会强制覆盖。
 
-### 5. 网络工具 / BBR
+### 5. 网络工具 / BBR / 防火墙
 
 包含：
 
@@ -234,6 +234,7 @@ Nginx Proxy Manager 安装脚本来自：
 - 安装 XanMod 内核（内置并默认启用 BBRv3，需 x86_64 + Debian/Ubuntu，装完需重启）
 - 查看 XanMod / BBRv3 状态（内核、CPU psABI 等级、拥塞控制算法）
 - NodeQuality 综合测评（运行 `bash <(curl -sL https://run.NodeQuality.com)`）
+- 防火墙与常用端口放行（自动识别 UFW / firewalld，一键放行 22/80/443 或自定义 TCP/UDP/双协议端口并查看状态）
 
 XanMod APT 源使用官方系统代号 suite。安装前会清理旧的 `/etc/apt/sources.list.d/xanmod-release.list` 并自动覆盖旧 keyring，再检查 `https://deb.xanmod.org/dists/<codename>/Release` 是否存在；如果当前系统代号（例如 Ubuntu 22.04 的 `jammy`）已不在 XanMod APT 仓库中，会给出明确提示而不是留下坏源导致 `apt update` 失败。
 
@@ -248,23 +249,24 @@ export WARP_INSTALLER_URL=<GitHub 镜像 menu.sh 地址>
 f
 ```
 
-### 6. 系统工具 / DD
+### 6. 系统工具 / 清理 / DD
 
 包含：
 
+- 系统信息总览（主机、架构、内核、内存、磁盘、监听端口、防火墙与到期关机状态）
 - 查看监听端口
 - 查看高占用进程
-- 查看常见服务状态
+- 查看常见服务状态（含 `ssh`/`sshd`、`nginx`、`docker`、`sing-box`、`realm`、`cloudflared` 等）
+- 系统清理（清理 apt/dnf/yum 缓存、无用依赖及 7 天前 journald 日志）
 - 重启 SSH 服务
 - 查看最近登录
-- 重启服务器
-- DD 重装系统入口
-- Komari 服务器监控
 - VPS 到期关机
+- 重启服务器
+- DD 重装系统入口（默认选项为返回，防止误按回车触发）
 
 「VPS 到期关机」使用 systemd timer 管理一次性关机任务，支持设置到期时间、增加 1 个月、修改到期日期、查看剩余时间和取消自动关机。时间格式为 `YYYY-MM-DD HH:MM`，例如 `2026-09-30 23:59`。到期时间会保存到 `/etc/taobox-auto-shutdown/expiry`；启用 `Persistent=true` 后，如果 VPS 在到期时离线，重新启动后会立即执行关机。
 
-Komari 入口位于「系统工具 / DD」。进入后可选择安装 / 重装、升级或卸载。升级会立即检查并下载 Komari 官方最新原生二进制，保留数据并自动重启服务；安装时输入域名后，会按官方原生二进制方式安装 Komari，监听 `127.0.0.1:25774`，再自动注册到 TaoBox 共享 Nginx 网关，共用证书与 443 分流逻辑。卸载会移除 `komari.service`、自动更新定时器、`/opt/komari` 和对应 TaoBox Nginx 反代配置。
+> 说明：原 Komari 监控安装与共享 Nginx 网关代码已从 `v0.17.0` 移除，以保持工具箱轻量专注。
 
 DD 重装入口当前提供：
 
@@ -317,11 +319,13 @@ JSHOOK=facker bash bootstrap-vps.sh
 
 ```text
 bootstrap-vps.sh              # 自包含安装器，会写入 ~/ssh-key-menu.sh
-ssh-key-menu.sh               # 已展开的菜单脚本版本
+ssh-key-menu.sh               # 已展开的菜单脚本版本（与 bootstrap-vps.sh 由脚本自动同步）
+scripts/sync_bootstrap.py     # 将 ssh-key-menu.sh 同步嵌入 bootstrap-vps.sh 并校验一致性
 scripts/taobox-speed.sh       # TaoBox Speed 一体化脚本
 scripts/uninstall-taobox.sh   # 卸载 TaoBox 菜单本身，保留业务服务和数据
 scripts/tcp-one-click-optimize.sh
 scripts/lib/tcp-core.sh       # TCP 调优兼容库
+tests/menu_smoke.sh           # 菜单语法、辅助函数与安装/卸载冒烟测试
 inventory/                    # 早期 Ansible 批量管理示例
 playbooks/                    # 早期 Ansible playbook
 scripts/render_ssh_config.py  # 根据 inventory 生成 SSH config

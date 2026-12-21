@@ -31,5 +31,14 @@ jobs:
       - name: Validate VPS bootstrap shell script
         run: bash -n ./bootstrap-vps.sh
 
+      - name: Validate uninstall shell script
+        run: bash -n ./scripts/uninstall-taobox.sh
+
       - name: Validate TaoBox Speed shell script
         run: bash -n ./scripts/taobox-speed.sh
+
+      - name: Verify bootstrap-vps.sh matches ssh-key-menu.sh
+        run: python scripts/sync_bootstrap.py --check
+
+      - name: Run menu smoke tests
+        run: bash ./tests/menu_smoke.sh
