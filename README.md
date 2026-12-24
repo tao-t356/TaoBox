@@ -6,7 +6,7 @@ TaoBox 是一个面向 VPS 的一体化命令行工具箱，入口脚本会安�
 
 ## 当前版本
 
-- TaoBox VPS Toolbox：`v0.17.1`
+- TaoBox VPS Toolbox：`v0.18.0`
 - TaoBox Speed：`v1.0.0-taobox.6`
 - 默认安装路径：`~/ssh-key-menu.sh`
 - 默认快捷命令：`f`
@@ -79,7 +79,7 @@ curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/scripts/uninstall-taobox.
 
 ### 1. SSH 登录管理
 
-用于把 VPS 从密码登录逐步切换到公钥登录。
+用于把 VPS 从密码登录逐步切换到公钥登录，并内置商用级 SSH 登录 Telegram 通知模块。
 
 包含：
 
@@ -90,6 +90,12 @@ curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/scripts/uninstall-taobox.
 - 编辑 `authorized_keys`
 - 查看本机密钥和 `authorized_keys`
 - 关闭 / 开启密码登录
+- **SSH 登录 Telegram 通知**：
+  - 内置交互式配置向导：一步步提示 `@BotFather` 申请 Token、在线校验 Bot 有效性，并支持自动拉取 `getUpdates` 识别个人/群组 Chat ID（也支持手动输入与超级群组话题 ID）
+  - 默认启用 **同 IP 30 分钟（1800s）防刷屏冷却**，支持按需修改（如 `30m` / `1h` / `0` 关闭）
+  - 正常推送消息自动附带 **本机上次 SSH 登录时间与来源 IP**、VPS 备注名、公网 IP、登录用户、来源 IP 与可选异步归属地查询
+  - 基于 `/etc/pam.d/sshd` 的 `session optional pam_exec.so` + 后台异步发送，绝不拖慢或锁死 SSH 登录；自动检测 `UsePAM` 及旧版脚本避免重复推送
+  - 支持免通知 IP / 用户白名单、退出会话提醒、Telegram API 反代地址、一键测试、暂停/恢复、日志诊断与干净卸载
 
 建议流程：
 

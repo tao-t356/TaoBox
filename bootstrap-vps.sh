@@ -117,13 +117,25 @@ SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)/$(basename "$0")"
 APP_NAME="TaoBox"
 REPO_SLUG="tao-t356/TaoBox"
-TOOLBOX_VERSION="0.17.1"
+TOOLBOX_VERSION="0.18.0"
 CURRENT_USER="$(id -un)"
 CURRENT_HOME="${HOME:-/root}"
 SSH_DIR="${CURRENT_HOME}/.ssh"
 AUTHORIZED_KEYS="${SSH_DIR}/authorized_keys"
 MARK_BEGIN="# BEGIN VPS-SSH-KEY-MENU"
 MARK_END="# END VPS-SSH-KEY-MENU"
+SSH_TG_CONF_DIR="${SSH_TG_CONF_DIR:-/etc/taobox-ssh-tg}"
+SSH_TG_CONF_FILE="${SSH_TG_CONF_FILE:-${SSH_TG_CONF_DIR}/config.env}"
+SSH_TG_BIN_DIR="${SSH_TG_BIN_DIR:-/usr/local/libexec/taobox-ssh-tg}"
+SSH_TG_HOOK_SCRIPT="${SSH_TG_HOOK_SCRIPT:-${SSH_TG_BIN_DIR}/hook.sh}"
+SSH_TG_SEND_SCRIPT="${SSH_TG_SEND_SCRIPT:-${SSH_TG_BIN_DIR}/send.sh}"
+SSH_TG_STATE_DIR="${SSH_TG_STATE_DIR:-/var/lib/taobox-ssh-tg}"
+SSH_TG_LOG_FILE="${SSH_TG_LOG_FILE:-/var/log/taobox-ssh-tg.log}"
+SSH_TG_PAM_FILE="${SSH_TG_PAM_FILE:-/etc/pam.d/sshd}"
+SSH_TG_PAM_BEGIN="# BEGIN TAOBOX-SSH-TG"
+SSH_TG_PAM_END="# END TAOBOX-SSH-TG"
+SSH_TG_DEFAULT_COOLDOWN=1800
+SSH_TG_DEFAULT_API_BASE="https://api.telegram.org"
 REALM_BIN="/usr/local/bin/realm"
 REALM_DIR="/etc/realm"
 REALM_RULES_FILE="${REALM_DIR}/taobox-rules.tsv"
@@ -536,6 +548,7 @@ print_ssh_menu() {
   say "  密码登录 : $(password_status_text)"
   say "  公钥登录 : $(pubkey_status_text)"
   say "  公钥条数 : $(count_authorized_keys)"
+  say "  TG 通知  : $(get_ssh_tg_summary)"
   print_divider
   menu_item "1" "生成本机密钥对"
   menu_item "2" "手动输入一行公钥"
@@ -546,6 +559,7 @@ print_ssh_menu() {
   menu_item "7" "查看 authorized_keys"
   menu_item "8" "关闭密码登录"
   menu_item "9" "开启密码登录"
+  menu_item "10" "SSH 登录 Telegram 通知"
   menu_back_item
   print_divider
 }
@@ -3418,6 +3432,1496 @@ EOF
   rm -f "${tmp_script}"
 }
 
+# ============================================================================
+# SSH Login Telegram Notification Module (PAM-based, commercial-grade)
+# ============================================================================
+
+ssh_tg_run_priv() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+    return $?
+  fi
+
+  local probe_dir=""
+  probe_dir="$(dirname "${SSH_TG_CONF_FILE}")"
+  if [ -w "${probe_dir}" ] 2>/dev/null || [ -w "$(dirname "${probe_dir}")" ] 2>/dev/null; then
+    if [ "${SSH_TG_PAM_FILE}" != "/etc/pam.d/sshd" ]; then
+      "$@"
+      return $?
+    fi
+  fi
+
+  run_root "$@"
+}
+
+ssh_tg_quote_env() {
+  local val="$1"
+  val="${val//\'/\'\"\'\"\'}"
+  printf "'%s'" "${val}"
+}
+
+ssh_tg_html_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+ssh_tg_mask_token() {
+  local token="${1:-}"
+  local len="${#token}"
+  if [ -z "${token}" ]; then
+    printf '未配置'
+    return 0
+  fi
+  if [ "${len}" -le 12 ]; then
+    printf '****'
+    return 0
+  fi
+  local prefix="${token%%:*}"
+  local suffix="${token: -4}"
+  if [ "${prefix}" != "${token}" ] && [ -n "${prefix}" ]; then
+    printf '%s:****...%s' "${prefix}" "${suffix}"
+  else
+    printf '%s****%s' "${token:0:4}" "${suffix}"
+  fi
+}
+
+ssh_tg_is_valid_token() {
+  local token="${1:-}"
+  printf '%s' "${token}" | grep -Eq '^[0-9]{5,}:[A-Za-z0-9_-]{20,}$'
+}
+
+ssh_tg_is_valid_chat_id() {
+  local chat_id="${1:-}"
+  printf '%s' "${chat_id}" | grep -Eq '^-?[0-9]+$'
+}
+
+ssh_tg_is_valid_thread_id() {
+  local thread_id="${1:-}"
+  [ -z "${thread_id}" ] && return 0
+  printf '%s' "${thread_id}" | grep -Eq '^[0-9]+$'
+}
+
+ssh_tg_is_valid_api_base() {
+  local base="${1:-}"
+  printf '%s' "${base}" | grep -Eq '^https?://[^[:space:]]+$'
+}
+
+ssh_tg_normalize_api_base() {
+  local base="${1:-${SSH_TG_DEFAULT_API_BASE}}"
+  base="${base%/}"
+  printf '%s' "${base}"
+}
+
+ssh_tg_parse_cooldown_seconds() {
+  local raw="${1:-}"
+  raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  if [ -z "${raw}" ]; then
+    return 1
+  fi
+  if printf '%s' "${raw}" | grep -Eq '^[0-9]+$'; then
+    printf '%s' "$((10#${raw}))"
+    return 0
+  fi
+  if printf '%s' "${raw}" | grep -Eq '^[0-9]+s$'; then
+    raw="${raw%s}"
+    printf '%s' "$((10#${raw}))"
+    return 0
+  fi
+  if printf '%s' "${raw}" | grep -Eq '^[0-9]+m$'; then
+    raw="${raw%m}"
+    printf '%s' "$((10#${raw} * 60))"
+    return 0
+  fi
+  if printf '%s' "${raw}" | grep -Eq '^[0-9]+h$'; then
+    raw="${raw%h}"
+    printf '%s' "$((10#${raw} * 3600))"
+    return 0
+  fi
+  return 1
+}
+
+ssh_tg_format_cooldown() {
+  local sec="${1:-0}"
+  if ! printf '%s' "${sec}" | grep -Eq '^[0-9]+$' || [ "${sec}" -le 0 ]; then
+    printf '不限制 (每次登录都发送)'
+    return 0
+  fi
+  if [ $((sec % 3600)) -eq 0 ]; then
+    printf '同 IP %s 小时 (%ss)' "$((sec / 3600))" "${sec}"
+  elif [ $((sec % 60)) -eq 0 ]; then
+    printf '同 IP %s 分钟 (%ss)' "$((sec / 60))" "${sec}"
+  else
+    printf '同 IP %s 秒' "${sec}"
+  fi
+}
+
+ssh_tg_normalize_list() {
+  printf '%s' "${1:-}" | tr ',;' '  ' | awk '{for(i=1;i<=NF;i++) printf "%s%s", (i>1?",":""), $i}'
+}
+
+ssh_tg_detect_public_ip() {
+  local ip=""
+  if have_cmd curl; then
+    ip="$(curl -4 -fsS --connect-timeout 3 --max-time 4 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -z "${ip}" ]; then
+      ip="$(curl -4 -fsS --connect-timeout 3 --max-time 4 https://icanhazip.com 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    if [ -z "${ip}" ]; then
+      ip="$(curl -6 -fsS --connect-timeout 3 --max-time 4 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+  fi
+  if [ -z "${ip}" ]; then
+    ip="$(get_primary_ip)"
+  fi
+  printf '%s' "${ip:-unknown}"
+}
+
+ssh_tg_pam_is_enabled() {
+  [ -r "${SSH_TG_PAM_FILE}" ] && grep -Fqs "${SSH_TG_PAM_BEGIN}" "${SSH_TG_PAM_FILE}"
+}
+
+ssh_tg_legacy_pam_exists() {
+  [ -r "${SSH_TG_PAM_FILE}" ] && grep -Eq 'pam_exec\.so.*/usr/local/bin/ssh-login-tg\.sh' "${SSH_TG_PAM_FILE}"
+}
+
+ssh_tg_load_config() {
+  SSH_TG_CFG_ENABLED="0"
+  SSH_TG_CFG_TOKEN=""
+  SSH_TG_CFG_CHAT_ID=""
+  SSH_TG_CFG_THREAD_ID=""
+  SSH_TG_CFG_NODE_LABEL=""
+  SSH_TG_CFG_VPS_IP=""
+  SSH_TG_CFG_COOLDOWN_SEC="${SSH_TG_DEFAULT_COOLDOWN}"
+  SSH_TG_CFG_GEOIP="1"
+  SSH_TG_CFG_NOTIFY_LOGOUT="0"
+  SSH_TG_CFG_IGNORE_IPS=""
+  SSH_TG_CFG_IGNORE_USERS=""
+  SSH_TG_CFG_API_BASE="${SSH_TG_DEFAULT_API_BASE}"
+
+  local content=""
+  if [ -r "${SSH_TG_CONF_FILE}" ]; then
+    content="$(cat "${SSH_TG_CONF_FILE}" 2>/dev/null || true)"
+  elif [ -f "${SSH_TG_CONF_FILE}" ] || ssh_tg_run_priv test -f "${SSH_TG_CONF_FILE}" 2>/dev/null; then
+    content="$(ssh_tg_run_priv cat "${SSH_TG_CONF_FILE}" 2>/dev/null || true)"
+  else
+    return 1
+  fi
+
+  [ -n "${content}" ] || return 1
+
+  eval "$(
+    TG_ENABLED="0"
+    TG_TOKEN=""
+    TG_CHAT_ID=""
+    TG_THREAD_ID=""
+    TG_NODE_LABEL=""
+    TG_VPS_IP=""
+    TG_COOLDOWN_SEC="${SSH_TG_DEFAULT_COOLDOWN}"
+    TG_GEOIP="1"
+    TG_NOTIFY_LOGOUT="0"
+    TG_IGNORE_IPS=""
+    TG_IGNORE_USERS=""
+    TG_API_BASE="${SSH_TG_DEFAULT_API_BASE}"
+    eval "${content}" 2>/dev/null || true
+    printf 'SSH_TG_CFG_ENABLED=%s\n' "$(ssh_tg_quote_env "${TG_ENABLED}")"
+    printf 'SSH_TG_CFG_TOKEN=%s\n' "$(ssh_tg_quote_env "${TG_TOKEN}")"
+    printf 'SSH_TG_CFG_CHAT_ID=%s\n' "$(ssh_tg_quote_env "${TG_CHAT_ID}")"
+    printf 'SSH_TG_CFG_THREAD_ID=%s\n' "$(ssh_tg_quote_env "${TG_THREAD_ID}")"
+    printf 'SSH_TG_CFG_NODE_LABEL=%s\n' "$(ssh_tg_quote_env "${TG_NODE_LABEL}")"
+    printf 'SSH_TG_CFG_VPS_IP=%s\n' "$(ssh_tg_quote_env "${TG_VPS_IP}")"
+    printf 'SSH_TG_CFG_COOLDOWN_SEC=%s\n' "$(ssh_tg_quote_env "${TG_COOLDOWN_SEC}")"
+    printf 'SSH_TG_CFG_GEOIP=%s\n' "$(ssh_tg_quote_env "${TG_GEOIP}")"
+    printf 'SSH_TG_CFG_NOTIFY_LOGOUT=%s\n' "$(ssh_tg_quote_env "${TG_NOTIFY_LOGOUT}")"
+    printf 'SSH_TG_CFG_IGNORE_IPS=%s\n' "$(ssh_tg_quote_env "${TG_IGNORE_IPS}")"
+    printf 'SSH_TG_CFG_IGNORE_USERS=%s\n' "$(ssh_tg_quote_env "${TG_IGNORE_USERS}")"
+    printf 'SSH_TG_CFG_API_BASE=%s\n' "$(ssh_tg_quote_env "${TG_API_BASE}")"
+  )"
+  return 0
+}
+
+get_ssh_tg_summary() {
+  if [ ! -e "${SSH_TG_CONF_FILE}" ] && ! [ -x "${SSH_TG_HOOK_SCRIPT}" ]; then
+    if ssh_tg_legacy_pam_exists; then
+      printf '检测到旧版脚本 (未托管)'
+    else
+      printf '未配置'
+    fi
+    return 0
+  fi
+
+  local enabled="0"
+  local cooldown="${SSH_TG_DEFAULT_COOLDOWN}"
+  if [ -r "${SSH_TG_CONF_FILE}" ]; then
+    enabled="$(
+      TG_ENABLED="0"
+      # shellcheck disable=SC1090
+      . "${SSH_TG_CONF_FILE}" 2>/dev/null || true
+      printf '%s' "${TG_ENABLED}"
+    )"
+    cooldown="$(
+      TG_COOLDOWN_SEC="${SSH_TG_DEFAULT_COOLDOWN}"
+      # shellcheck disable=SC1090
+      . "${SSH_TG_CONF_FILE}" 2>/dev/null || true
+      printf '%s' "${TG_COOLDOWN_SEC}"
+    )"
+  elif ssh_tg_pam_is_enabled; then
+    enabled="1"
+  fi
+
+  if ssh_tg_pam_is_enabled && [ "${enabled}" = "1" ]; then
+    if [ "${cooldown}" -gt 0 ] 2>/dev/null && [ $((cooldown % 60)) -eq 0 ]; then
+      printf '已启用 (同 IP %s 分钟去重)' "$((cooldown / 60))"
+    elif [ "${cooldown}" -gt 0 ] 2>/dev/null; then
+      printf '已启用 (同 IP %ss 去重)' "${cooldown}"
+    else
+      printf '已启用 (无去重冷却)'
+    fi
+  elif [ -e "${SSH_TG_CONF_FILE}" ] || [ -x "${SSH_TG_HOOK_SCRIPT}" ]; then
+    printf '已暂停 (配置已保留)'
+  else
+    printf '未完整安装'
+  fi
+}
+
+ssh_tg_json_is_ok() {
+  printf '%s' "$1" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'
+}
+
+ssh_tg_json_extract_string_field() {
+  local json="$1"
+  local key="$2"
+  local out=""
+  if have_cmd python3; then
+    out="$(python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+key = sys.argv[2]
+val = data.get(key)
+if val is None and isinstance(data.get("result"), dict):
+    val = data["result"].get(key)
+if val is None:
+    sys.exit(1)
+print(val)
+' "${json}" "${key}" 2>/dev/null || true)"
+    if [ -n "${out}" ]; then
+      printf '%s\n' "${out}"
+      return 0
+    fi
+  fi
+  printf '%s' "${json}" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+ssh_tg_explain_api_error() {
+  local raw="${1:-}"
+  local desc=""
+  desc="$(ssh_tg_json_extract_string_field "${raw}" "description" || true)"
+  case "${raw}${desc}" in
+    *"Unauthorized"*|*"Not Found"*)
+      printf 'Bot Token 无效或格式错误，请回到 @BotFather 重新核对 Token。'
+      ;;
+    *"chat not found"*|*"USER_ID_INVALID"*)
+      printf '找不到目标 Chat ID：请先在 Telegram 里打开你的 Bot 点击 Start（或把 Bot 拉入群组并发送一条消息），再核对 Chat ID。'
+      ;;
+    *"bot was blocked by the user"*)
+      printf '你已拉黑/停用该 Bot，请在 Telegram 中解除屏蔽并点击 Start。'
+      ;;
+    *"bot can't initiate conversation"*)
+      printf 'Bot 无法主动发起私聊：请先给该 Bot 发送一次 /start。'
+      ;;
+    *"message thread not found"*)
+      printf '话题 ID (message_thread_id) 不存在，请检查超级群组话题 ID 或留空。'
+      ;;
+    *"group chat was upgraded to a supergroup"*)
+      printf '该群组已升级为超级群组，Chat ID 已变更为 -100 开头的新 ID，请重新获取。'
+      ;;
+    *"Could not resolve"*|*"Failed to connect"*|*"timed out"*|*"Connection timed out"*|*"curl:"*)
+      printf '当前 VPS 无法直连 Telegram API，请检查网络或在配置中填写 Telegram API 反代地址。'
+      ;;
+    *)
+      if [ -n "${desc}" ]; then
+        printf 'Telegram API 返回错误: %s' "${desc}"
+      elif [ -n "${raw}" ]; then
+        printf '请求失败: %s' "${raw:0:180}"
+      else
+        printf '请求无响应，请检查 VPS 网络或 Telegram API 连通性。'
+      fi
+      ;;
+  esac
+}
+
+ssh_tg_parse_getupdates_chats() {
+  local json="$1"
+  local out=""
+  if have_cmd python3 && python3 -c 'import json' >/dev/null 2>&1; then
+    out="$(python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(0)
+if not data.get("ok"):
+    sys.exit(0)
+seen = {}
+order = []
+for upd in data.get("result") or []:
+    if not isinstance(upd, dict):
+        continue
+    for k in ("message", "edited_message", "channel_post", "edited_channel_post", "my_chat_member", "chat_member"):
+        obj = upd.get(k)
+        if isinstance(obj, dict) and isinstance(obj.get("chat"), dict):
+            chat = obj["chat"]
+            cid = str(chat.get("id", "")).strip()
+            if not cid:
+                continue
+            ctype = str(chat.get("type", "unknown"))
+            title = str(chat.get("title") or "").strip()
+            first = str(chat.get("first_name") or "").strip()
+            last = str(chat.get("last_name") or "").strip()
+            uname = str(chat.get("username") or "").strip()
+            name = title or (" ".join(x for x in (first, last) if x))
+            if uname:
+                label = f"{name} (@{uname})" if name else f"@{uname}"
+            else:
+                label = name or "未命名会话"
+            label = label.replace("\t", " ").replace("\n", " ")
+            if cid not in seen:
+                order.append(cid)
+            seen[cid] = (ctype, label)
+for cid in order:
+    ctype, label = seen[cid]
+    print(f"{cid}\t{ctype}\t{label}")
+' "${json}" 2>/dev/null || true)"
+    printf '%s\n' "${out}" | awk 'NF'
+    return 0
+  fi
+
+  printf '%s' "${json}" | awk '
+    {
+      s = $0
+      while (match(s, /"chat"[[:space:]]*:[[:space:]]*\{[^}]*\}/)) {
+        blk = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        cid = ""; ctype = "unknown"; title = ""; first = ""; uname = ""
+        if (match(blk, /"id"[[:space:]]*:[[:space:]]*-?[0-9]+/)) {
+          cid = substr(blk, RSTART, RLENGTH)
+          sub(/.*"id"[[:space:]]*:[[:space:]]*/, "", cid)
+        }
+        if (match(blk, /"type"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          ctype = substr(blk, RSTART, RLENGTH)
+          sub(/.*"type"[[:space:]]*:[[:space:]]*"/, "", ctype)
+          sub(/"$/, "", ctype)
+        }
+        if (match(blk, /"title"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          title = substr(blk, RSTART, RLENGTH)
+          sub(/.*"title"[[:space:]]*:[[:space:]]*"/, "", title)
+          sub(/"$/, "", title)
+        }
+        if (match(blk, /"first_name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          first = substr(blk, RSTART, RLENGTH)
+          sub(/.*"first_name"[[:space:]]*:[[:space:]]*"/, "", first)
+          sub(/"$/, "", first)
+        }
+        if (match(blk, /"username"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+          uname = substr(blk, RSTART, RLENGTH)
+          sub(/.*"username"[[:space:]]*:[[:space:]]*"/, "", uname)
+          sub(/"$/, "", uname)
+        }
+        if (cid != "" && !seen[cid]++) {
+          label = (title != "" ? title : first)
+          if (uname != "") {
+            label = (label != "" ? label " (@" uname ")" : "@" uname)
+          }
+          if (label == "") label = "未命名会话"
+          printf "%s\t%s\t%s\n", cid, ctype, label
+        }
+      }
+    }
+  '
+}
+
+ssh_tg_chat_type_cn() {
+  case "$1" in
+    private) printf '私聊' ;;
+    group) printf '群组' ;;
+    supergroup) printf '超级群组' ;;
+    channel) printf '频道' ;;
+    *) printf '%s' "${1:-未知}" ;;
+  esac
+}
+
+ssh_tg_write_config() {
+  local enabled="$1"
+  local token="$2"
+  local chat_id="$3"
+  local thread_id="$4"
+  local node_label="$5"
+  local vps_ip="$6"
+  local cooldown_sec="$7"
+  local geoip="$8"
+  local notify_logout="$9"
+  local ignore_ips="${10}"
+  local ignore_users="${11}"
+  local api_base="${12}"
+
+  local tmp_cfg=""
+  tmp_cfg="$(mktemp)"
+  chmod 600 "${tmp_cfg}"
+  {
+    printf '# Managed by TaoBox (SSH Login Telegram Notification)\n'
+    printf 'TG_ENABLED=%s\n' "$(ssh_tg_quote_env "${enabled}")"
+    printf 'TG_TOKEN=%s\n' "$(ssh_tg_quote_env "${token}")"
+    printf 'TG_CHAT_ID=%s\n' "$(ssh_tg_quote_env "${chat_id}")"
+    printf 'TG_THREAD_ID=%s\n' "$(ssh_tg_quote_env "${thread_id}")"
+    printf 'TG_NODE_LABEL=%s\n' "$(ssh_tg_quote_env "${node_label}")"
+    printf 'TG_VPS_IP=%s\n' "$(ssh_tg_quote_env "${vps_ip}")"
+    printf 'TG_COOLDOWN_SEC=%s\n' "$(ssh_tg_quote_env "${cooldown_sec}")"
+    printf 'TG_GEOIP=%s\n' "$(ssh_tg_quote_env "${geoip}")"
+    printf 'TG_NOTIFY_LOGOUT=%s\n' "$(ssh_tg_quote_env "${notify_logout}")"
+    printf 'TG_IGNORE_IPS=%s\n' "$(ssh_tg_quote_env "${ignore_ips}")"
+    printf 'TG_IGNORE_USERS=%s\n' "$(ssh_tg_quote_env "${ignore_users}")"
+    printf 'TG_API_BASE=%s\n' "$(ssh_tg_quote_env "$(ssh_tg_normalize_api_base "${api_base}")")"
+  } > "${tmp_cfg}"
+
+  ssh_tg_run_priv mkdir -p "${SSH_TG_CONF_DIR}"
+  ssh_tg_run_priv chmod 700 "${SSH_TG_CONF_DIR}"
+  ssh_tg_run_priv cp "${tmp_cfg}" "${SSH_TG_CONF_FILE}"
+  ssh_tg_run_priv chmod 600 "${SSH_TG_CONF_FILE}"
+  rm -f "${tmp_cfg}"
+}
+
+ssh_tg_install_scripts() {
+  local tmp_hook=""
+  local tmp_send=""
+  tmp_hook="$(mktemp)"
+  tmp_send="$(mktemp)"
+
+  cat > "${tmp_hook}" <<EOF
+#!/usr/bin/env bash
+# Managed by TaoBox (SSH Login Telegram PAM Hook)
+# Never block or fail SSH login under any circumstance.
+
+CONF_FILE=$(ssh_tg_quote_env "${SSH_TG_CONF_FILE}")
+SEND_SCRIPT=$(ssh_tg_quote_env "${SSH_TG_SEND_SCRIPT}")
+
+[ -r "\${CONF_FILE}" ] || exit 0
+[ -x "\${SEND_SCRIPT}" ] || exit 0
+
+case "\${PAM_SERVICE:-}" in
+  sshd|ssh|sshd-*) ;;
+  *) exit 0 ;;
+esac
+
+[ -n "\${PAM_RHOST:-}" ] || exit 0
+
+TG_ENABLED="0"
+TG_NOTIFY_LOGOUT="0"
+# shellcheck disable=SC1090
+. "\${CONF_FILE}" 2>/dev/null || exit 0
+[ "\${TG_ENABLED}" = "1" ] || exit 0
+
+case "\${PAM_TYPE:-}" in
+  open_session) ;;
+  close_session)
+    [ "\${TG_NOTIFY_LOGOUT}" = "1" ] || exit 0
+    ;;
+  *) exit 0 ;;
+esac
+
+NOW_EPOCH="\${TAOBOX_SSH_TG_NOW_EPOCH:-\$(date +%s)}"
+NOW_STR="\${TAOBOX_SSH_TG_NOW_STR:-\$(date '+%Y-%m-%d %H:%M:%S %Z')}"
+
+if [ "\${TAOBOX_SSH_TG_SYNC:-0}" = "1" ]; then
+  "\${SEND_SCRIPT}" "\${PAM_TYPE}" "\${PAM_USER:-unknown}" "\${PAM_RHOST}" "\${PAM_TTY:-unknown}" "\${PAM_SERVICE:-sshd}" "\${NOW_EPOCH}" "\${NOW_STR}" >/dev/null 2>&1 || true
+  exit 0
+fi
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid "\${SEND_SCRIPT}" "\${PAM_TYPE}" "\${PAM_USER:-unknown}" "\${PAM_RHOST}" "\${PAM_TTY:-unknown}" "\${PAM_SERVICE:-sshd}" "\${NOW_EPOCH}" "\${NOW_STR}" </dev/null >/dev/null 2>&1 &
+else
+  nohup "\${SEND_SCRIPT}" "\${PAM_TYPE}" "\${PAM_USER:-unknown}" "\${PAM_RHOST}" "\${PAM_TTY:-unknown}" "\${PAM_SERVICE:-sshd}" "\${NOW_EPOCH}" "\${NOW_STR}" </dev/null >/dev/null 2>&1 &
+fi
+exit 0
+EOF
+
+  cat > "${tmp_send}" <<EOF
+#!/usr/bin/env bash
+# Managed by TaoBox (SSH Login Telegram Sender)
+
+CONF_FILE=$(ssh_tg_quote_env "${SSH_TG_CONF_FILE}")
+STATE_DIR=$(ssh_tg_quote_env "${SSH_TG_STATE_DIR}")
+LOG_FILE=$(ssh_tg_quote_env "${SSH_TG_LOG_FILE}")
+
+log_line() {
+  local msg="\$1"
+  mkdir -p "\$(dirname "\${LOG_FILE}")" 2>/dev/null || return 0
+  printf '%s %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\${msg}" >> "\${LOG_FILE}" 2>/dev/null || true
+  local lines=""
+  lines="\$(wc -l < "\${LOG_FILE}" 2>/dev/null || echo 0)"
+  if [ "\${lines}" -gt 600 ] 2>/dev/null; then
+    local tmp_log="\${LOG_FILE}.tmp.\$\$"
+    tail -n 500 "\${LOG_FILE}" > "\${tmp_log}" 2>/dev/null && mv -f "\${tmp_log}" "\${LOG_FILE}" 2>/dev/null || rm -f "\${tmp_log}" 2>/dev/null
+  fi
+}
+
+html_escape() {
+  printf '%s' "\$1" | sed -e 's/&/\\&amp;/g' -e 's/</\\&lt;/g' -e 's/>/\\&gt;/g'
+}
+
+list_contains() {
+  local needle="\$1"
+  local csv="\$2"
+  local item=""
+  [ -n "\${needle}" ] && [ -n "\${csv}" ] || return 1
+  local old_ifs="\${IFS}"
+  IFS=', '
+  for item in \${csv}; do
+    if [ -n "\${item}" ] && [ "\${item}" = "\${needle}" ]; then
+      IFS="\${old_ifs}"
+      return 0
+    fi
+  done
+  IFS="\${old_ifs}"
+  return 1
+}
+
+is_private_ip() {
+  case "\$1" in
+    127.*|10.*|192.168.*|169.254.*|::1|fe80:*|fc*|fd*|localhost) return 0 ;;
+    172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+lookup_geoip() {
+  local ip="\$1"
+  is_private_ip "\${ip}" && { printf '内网/本地'; return 0; }
+  command -v curl >/dev/null 2>&1 || return 0
+  local resp=""
+  resp="\$(curl -fsS --connect-timeout 2 --max-time 2 "http://ip-api.com/line/\${ip}?fields=status,country,regionName,city,isp&lang=zh-CN" 2>/dev/null || true)"
+  [ -n "\${resp}" ] || return 0
+  local status="" country="" region="" city="" isp=""
+  status="\$(printf '%s\n' "\${resp}" | sed -n '1p')"
+  [ "\${status}" = "success" ] || return 0
+  country="\$(printf '%s\n' "\${resp}" | sed -n '2p')"
+  region="\$(printf '%s\n' "\${resp}" | sed -n '3p')"
+  city="\$(printf '%s\n' "\${resp}" | sed -n '4p')"
+  isp="\$(printf '%s\n' "\${resp}" | sed -n '5p')"
+  local loc="\${country}"
+  if [ -n "\${region}" ] && [ "\${region}" != "\${country}" ]; then
+    loc="\${loc} \${region}"
+  fi
+  if [ -n "\${city}" ] && [ "\${city}" != "\${region}" ] && [ "\${city}" != "\${country}" ]; then
+    loc="\${loc} \${city}"
+  fi
+  if [ -n "\${isp}" ]; then
+    loc="\${loc} (\${isp})"
+  fi
+  printf '%s' "\${loc}"
+}
+
+MODE="pam"
+if [ "\${1:-}" = "--test" ]; then
+  MODE="test"
+  shift
+fi
+
+EVENT_TYPE="\${1:-open_session}"
+LOGIN_USER="\${2:-\${USER:-root}}"
+SOURCE_IP="\${3:-127.0.0.1}"
+LOGIN_TTY="\${4:-ssh}"
+LOGIN_SERVICE="\${5:-sshd}"
+NOW_EPOCH="\${6:-\${TAOBOX_SSH_TG_NOW_EPOCH:-\$(date +%s)}}"
+NOW_STR="\${7:-\${TAOBOX_SSH_TG_NOW_STR:-\$(date '+%Y-%m-%d %H:%M:%S %Z')}}"
+
+[ -r "\${CONF_FILE}" ] || {
+  [ "\${MODE}" = "test" ] && printf '配置文件不存在或不可读: %s\n' "\${CONF_FILE}" >&2
+  exit 1
+}
+
+TG_ENABLED="0"
+TG_TOKEN=""
+TG_CHAT_ID=""
+TG_THREAD_ID=""
+TG_NODE_LABEL=""
+TG_VPS_IP=""
+TG_COOLDOWN_SEC="1800"
+TG_GEOIP="1"
+TG_NOTIFY_LOGOUT="0"
+TG_IGNORE_IPS=""
+TG_IGNORE_USERS=""
+TG_API_BASE="https://api.telegram.org"
+
+# shellcheck disable=SC1090
+. "\${CONF_FILE}" 2>/dev/null || exit 1
+
+if [ "\${MODE}" != "test" ] && [ "\${TG_ENABLED}" != "1" ]; then
+  exit 0
+fi
+
+if [ -z "\${TG_TOKEN}" ] || [ -z "\${TG_CHAT_ID}" ]; then
+  log_line "[ERR] missing token or chat_id"
+  [ "\${MODE}" = "test" ] && printf '配置缺少 Bot Token 或 Chat ID。\n' >&2
+  exit 1
+fi
+
+if [ "\${MODE}" != "test" ]; then
+  if list_contains "\${SOURCE_IP}" "\${TG_IGNORE_IPS}"; then
+    log_line "[SKIP whitelist-ip] user=\${LOGIN_USER} ip=\${SOURCE_IP}"
+    exit 0
+  fi
+  if list_contains "\${LOGIN_USER}" "\${TG_IGNORE_USERS}"; then
+    log_line "[SKIP whitelist-user] user=\${LOGIN_USER} ip=\${SOURCE_IP}"
+    exit 0
+  fi
+fi
+
+mkdir -p "\${STATE_DIR}/cooldown" 2>/dev/null || true
+chmod 700 "\${STATE_DIR}" "\${STATE_DIR}/cooldown" 2>/dev/null || true
+
+LAST_LOGIN_FILE="\${STATE_DIR}/last_login.tsv"
+PREV_EPOCH=""
+PREV_TIME=""
+PREV_IP=""
+PREV_USER=""
+
+if [ -r "\${LAST_LOGIN_FILE}" ]; then
+  IFS=\$'\t' read -r PREV_EPOCH PREV_TIME PREV_IP PREV_USER < "\${LAST_LOGIN_FILE}" 2>/dev/null || true
+fi
+
+# Update VPS last SSH login record on real open_session (after reading previous record)
+if [ "\${MODE}" != "test" ] && [ "\${EVENT_TYPE}" = "open_session" ]; then
+  tmp_last="\${LAST_LOGIN_FILE}.tmp.\$\$"
+  printf '%s\t%s\t%s\t%s\n' "\${NOW_EPOCH}" "\${NOW_STR}" "\${SOURCE_IP}" "\${LOGIN_USER}" > "\${tmp_last}" 2>/dev/null \
+    && mv -f "\${tmp_last}" "\${LAST_LOGIN_FILE}" 2>/dev/null \
+    || rm -f "\${tmp_last}" 2>/dev/null
+fi
+
+# Same-IP cooldown check for open_session
+SAFE_IP_KEY="\$(printf '%s' "\${SOURCE_IP}" | tr -c 'A-Za-z0-9._-' '_')"
+COOLDOWN_FILE="\${STATE_DIR}/cooldown/ip_\${SAFE_IP_KEY}.ts"
+if [ "\${MODE}" != "test" ] && [ "\${EVENT_TYPE}" = "open_session" ] && [ "\${TG_COOLDOWN_SEC:-0}" -gt 0 ] 2>/dev/null; then
+  if [ -r "\${COOLDOWN_FILE}" ]; then
+    LAST_SENT_EPOCH="\$(cat "\${COOLDOWN_FILE}" 2>/dev/null || echo 0)"
+    if printf '%s' "\${LAST_SENT_EPOCH}" | grep -Eq '^[0-9]+$'; then
+      ELAPSED=\$((NOW_EPOCH - LAST_SENT_EPOCH))
+      if [ "\${ELAPSED}" -ge 0 ] && [ "\${ELAPSED}" -lt "\${TG_COOLDOWN_SEC}" ]; then
+        log_line "[SKIP cooldown] user=\${LOGIN_USER} ip=\${SOURCE_IP} elapsed=\${ELAPSED}s/\${TG_COOLDOWN_SEC}s"
+        exit 0
+      fi
+    fi
+  fi
+fi
+
+HOST_NAME="\$(hostname 2>/dev/null || echo unknown)"
+NODE_DISPLAY="\${TG_NODE_LABEL:-\${HOST_NAME}}"
+if [ "\${NODE_DISPLAY}" != "\${HOST_NAME}" ]; then
+  NODE_DISPLAY="\${NODE_DISPLAY} (\${HOST_NAME})"
+fi
+VPS_IP_DISPLAY="\${TG_VPS_IP:-unknown}"
+
+GEO_TEXT=""
+if [ "\${TG_GEOIP}" = "1" ]; then
+  GEO_TEXT="\$(lookup_geoip "\${SOURCE_IP}" || true)"
+fi
+
+if [ -n "\${PREV_TIME}" ] && [ -n "\${PREV_IP}" ]; then
+  PREV_LINE="\$(html_escape "\${PREV_TIME}") | <code>\$(html_escape "\${PREV_IP}")</code>"
+  if [ -n "\${PREV_USER}" ]; then
+    PREV_LINE="\${PREV_LINE} (\$(html_escape "\${PREV_USER}"))"
+  fi
+else
+  PREV_LINE="首次记录"
+fi
+
+HEADER="🔐 <b>SSH 登录提醒</b>"
+if [ "\${MODE}" = "test" ]; then
+  HEADER="🧪 <b>SSH 登录通知测试</b>"
+elif [ "\${EVENT_TYPE}" = "close_session" ]; then
+  HEADER="🚪 <b>SSH 退出提醒</b>"
+fi
+
+SRC_LINE="<code>\$(html_escape "\${SOURCE_IP}")</code>"
+if [ -n "\${GEO_TEXT}" ]; then
+  SRC_LINE="\${SRC_LINE} · \$(html_escape "\${GEO_TEXT}")"
+fi
+
+MSG="\${HEADER}
+━━━━━━━━━━━━━━━━━━
+🖥 节点: <b>\$(html_escape "\${NODE_DISPLAY}")</b>
+🌐 VPS IP: <code>\$(html_escape "\${VPS_IP_DISPLAY}")</code>
+👤 用户: <code>\$(html_escape "\${LOGIN_USER}")</code>
+📍 来源: \${SRC_LINE}
+🕒 时间: \$(html_escape "\${NOW_STR}")
+🕘 上次登录: \${PREV_LINE}
+🔌 会话: \$(html_escape "\${LOGIN_SERVICE}") / \$(html_escape "\${LOGIN_TTY}")"
+
+if [ "\${MODE}" = "test" ]; then
+  MSG="\${MSG}
+✅ <i>这是一条由 TaoBox 发送的测试通知，说明 Bot 配置正常。</i>"
+fi
+
+API_BASE="\${TG_API_BASE%/}"
+API_URL="\${API_BASE}/bot\${TG_TOKEN}/sendMessage"
+
+CURL_ARGS=(
+  -sS
+  --connect-timeout 5
+  --max-time 10
+  -X POST "\${API_URL}"
+  --data-urlencode "chat_id=\${TG_CHAT_ID}"
+  --data-urlencode "text=\${MSG}"
+  --data-urlencode "parse_mode=HTML"
+  --data-urlencode "disable_web_page_preview=true"
+)
+if [ -n "\${TG_THREAD_ID}" ]; then
+  CURL_ARGS+=(--data-urlencode "message_thread_id=\${TG_THREAD_ID}")
+fi
+
+RESP=""
+SENT_OK=0
+for attempt in 1 2; do
+  RESP="\$(curl "\${CURL_ARGS[@]}" 2>&1 || true)"
+  if printf '%s' "\${RESP}" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'; then
+    SENT_OK=1
+    break
+  fi
+  [ "\${attempt}" -lt 2 ] && [ "\${MODE}" != "test" ] && sleep 2
+done
+
+if [ "\${SENT_OK}" -eq 1 ]; then
+  if [ "\${MODE}" != "test" ] && [ "\${EVENT_TYPE}" = "open_session" ] && [ "\${TG_COOLDOWN_SEC:-0}" -gt 0 ] 2>/dev/null; then
+    printf '%s\n' "\${NOW_EPOCH}" > "\${COOLDOWN_FILE}" 2>/dev/null || true
+  fi
+  log_line "[OK] mode=\${MODE} event=\${EVENT_TYPE} user=\${LOGIN_USER} ip=\${SOURCE_IP}"
+  exit 0
+fi
+
+log_line "[FAIL] mode=\${MODE} event=\${EVENT_TYPE} user=\${LOGIN_USER} ip=\${SOURCE_IP} resp=\${RESP:0:180}"
+if [ "\${MODE}" = "test" ]; then
+  printf '%s\n' "\${RESP}" >&2
+fi
+exit 1
+EOF
+
+  ssh_tg_run_priv mkdir -p "${SSH_TG_BIN_DIR}" "${SSH_TG_STATE_DIR}/cooldown"
+  ssh_tg_run_priv chmod 755 "${SSH_TG_BIN_DIR}"
+  ssh_tg_run_priv chmod 700 "${SSH_TG_STATE_DIR}" "${SSH_TG_STATE_DIR}/cooldown"
+  ssh_tg_run_priv cp "${tmp_hook}" "${SSH_TG_HOOK_SCRIPT}"
+  ssh_tg_run_priv cp "${tmp_send}" "${SSH_TG_SEND_SCRIPT}"
+  ssh_tg_run_priv chmod 755 "${SSH_TG_HOOK_SCRIPT}" "${SSH_TG_SEND_SCRIPT}"
+  rm -f "${tmp_hook}" "${tmp_send}"
+}
+
+ssh_tg_enable_pam_hook() {
+  if [ ! -f "${SSH_TG_PAM_FILE}" ]; then
+    err "未找到 PAM 配置文件 ${SSH_TG_PAM_FILE}，无法挂载 SSH 登录通知。"
+    return 1
+  fi
+
+  local tmp_pam=""
+  tmp_pam="$(mktemp)"
+  awk -v b="${SSH_TG_PAM_BEGIN}" -v e="${SSH_TG_PAM_END}" '
+    BEGIN { skip = 0 }
+    $0 == b { skip = 1; next }
+    $0 == e { skip = 0; next }
+    !skip { print }
+  ' "${SSH_TG_PAM_FILE}" > "${tmp_pam}"
+
+  {
+    printf '\n%s\n' "${SSH_TG_PAM_BEGIN}"
+    printf 'session optional pam_exec.so %s\n' "${SSH_TG_HOOK_SCRIPT}"
+    printf '%s\n' "${SSH_TG_PAM_END}"
+  } >> "${tmp_pam}"
+
+  ssh_tg_run_priv cp -a "${SSH_TG_PAM_FILE}" "${SSH_TG_PAM_FILE}.taobox-bak-$(date +%Y%m%d-%H%M%S)"
+  ssh_tg_run_priv cp "${tmp_pam}" "${SSH_TG_PAM_FILE}"
+  rm -f "${tmp_pam}"
+}
+
+ssh_tg_disable_pam_hook() {
+  [ -f "${SSH_TG_PAM_FILE}" ] || return 0
+  ssh_tg_pam_is_enabled || return 0
+
+  local tmp_pam=""
+  tmp_pam="$(mktemp)"
+  awk -v b="${SSH_TG_PAM_BEGIN}" -v e="${SSH_TG_PAM_END}" '
+    BEGIN { skip = 0 }
+    $0 == b { skip = 1; next }
+    $0 == e { skip = 0; next }
+    !skip { print }
+  ' "${SSH_TG_PAM_FILE}" > "${tmp_pam}"
+
+  ssh_tg_run_priv cp -a "${SSH_TG_PAM_FILE}" "${SSH_TG_PAM_FILE}.taobox-bak-$(date +%Y%m%d-%H%M%S)"
+  ssh_tg_run_priv cp "${tmp_pam}" "${SSH_TG_PAM_FILE}"
+  rm -f "${tmp_pam}"
+}
+
+ssh_tg_remove_legacy_pam_hook() {
+  [ -f "${SSH_TG_PAM_FILE}" ] || return 0
+  ssh_tg_legacy_pam_exists || return 0
+
+  local tmp_pam=""
+  tmp_pam="$(mktemp)"
+  grep -Ev 'pam_exec\.so.*/usr/local/bin/ssh-login-tg\.sh' "${SSH_TG_PAM_FILE}" > "${tmp_pam}" || true
+  ssh_tg_run_priv cp -a "${SSH_TG_PAM_FILE}" "${SSH_TG_PAM_FILE}.taobox-legacy-bak-$(date +%Y%m%d-%H%M%S)"
+  ssh_tg_run_priv cp "${tmp_pam}" "${SSH_TG_PAM_FILE}"
+  rm -f "${tmp_pam}"
+}
+
+ssh_tg_check_and_fix_usepam() {
+  local pam_status=""
+  pam_status="$(effective_sshd_status usepam)"
+  if [ "${pam_status}" = "yes" ] || [ "${pam_status}" = "unknown" ] || [ -z "${pam_status}" ]; then
+    return 0
+  fi
+
+  warn "检测到当前 sshd 的 UsePAM=${pam_status}，PAM 登录钩子不会触发！"
+  local confirm=""
+  prompt_read -p "是否自动开启 UsePAM yes 并安全重载 SSH 服务？[Y/n]: " confirm || return 0
+  case "${confirm}" in
+    n|N)
+      warn "未修改 UsePAM，请稍后手动在 sshd_config 中开启 UsePAM yes。"
+      return 0
+      ;;
+  esac
+
+  local tmp_script=""
+  tmp_script="$(mktemp)"
+  cat > "${tmp_script}" <<'EOF'
+set -e
+CONFIG="/etc/ssh/sshd_config"
+if grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "${CONFIG}" 2>/dev/null; then
+  mkdir -p /etc/ssh/sshd_config.d
+  printf '# Managed by TaoBox SSH TG\nUsePAM yes\n' > /etc/ssh/sshd_config.d/05-taobox-usepam.conf
+else
+  cp -a "${CONFIG}" "${CONFIG}.taobox-pam-bak-$(date +%Y%m%d-%H%M%S)"
+  if grep -Eq '^[[:space:]]*UsePAM[[:space:]]+' "${CONFIG}"; then
+    sed -i 's/^[[:space:]]*UsePAM[[:space:]].*/UsePAM yes/' "${CONFIG}"
+  else
+    printf '\nUsePAM yes\n' >> "${CONFIG}"
+  fi
+fi
+
+if command -v sshd >/dev/null 2>&1; then
+  sshd -t
+elif [ -x /usr/sbin/sshd ]; then
+  /usr/sbin/sshd -t
+fi
+
+systemctl reload sshd 2>/dev/null || systemctl reload ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || service sshd reload 2>/dev/null || service ssh reload 2>/dev/null
+EOF
+  if ssh_tg_run_priv bash "${tmp_script}"; then
+    ok "已开启 UsePAM yes 并重载 SSH 服务。"
+  else
+    err "开启 UsePAM 失败，请手动检查 /etc/ssh/sshd_config。"
+  fi
+  rm -f "${tmp_script}"
+}
+
+ssh_tg_verify_bot_token_online() {
+  local token="$1"
+  local api_base="$2"
+  local url="$(ssh_tg_normalize_api_base "${api_base}")/bot${token}/getMe"
+  local resp=""
+  resp="$(curl -sS --connect-timeout 5 --max-time 8 "${url}" 2>&1 || true)"
+  if ssh_tg_json_is_ok "${resp}"; then
+    local uname=""
+    uname="$(ssh_tg_json_extract_string_field "${resp}" "username" || true)"
+    printf '%s' "${uname}"
+    return 0
+  fi
+  SSH_TG_LAST_API_ERROR="${resp}"
+  return 1
+}
+
+ssh_tg_run_test_send() {
+  if [ ! -x "${SSH_TG_SEND_SCRIPT}" ]; then
+    err "通知发送脚本尚未安装，请先运行「一键配置向导」。"
+    return 1
+  fi
+
+  local client_ip=""
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    client_ip="$(printf '%s' "${SSH_CONNECTION}" | awk '{print $1}')"
+  fi
+  [ -n "${client_ip}" ] || client_ip="127.0.0.1"
+
+  local err_out=""
+  local tmp_err=""
+  tmp_err="$(mktemp)"
+  if ssh_tg_run_priv "${SSH_TG_SEND_SCRIPT}" --test open_session "${CURRENT_USER}" "${client_ip}" "taobox-test" "sshd" 2>"${tmp_err}"; then
+    rm -f "${tmp_err}"
+    ok "测试通知发送成功！请检查你的 Telegram 是否已收到消息。"
+    return 0
+  else
+    err_out="$(cat "${tmp_err}" 2>/dev/null || true)"
+    rm -f "${tmp_err}"
+    err "测试通知发送失败。"
+    warn "排查建议：$(ssh_tg_explain_api_error "${err_out}")"
+    return 1
+  fi
+}
+
+option_ssh_tg_wizard() {
+  require_cmd curl || return 1
+
+  ssh_tg_load_config || true
+  local existing_token="${SSH_TG_CFG_TOKEN}"
+  local existing_chat="${SSH_TG_CFG_CHAT_ID}"
+  local existing_thread="${SSH_TG_CFG_THREAD_ID}"
+  local existing_label="${SSH_TG_CFG_NODE_LABEL:-$(hostname 2>/dev/null || echo vps)}"
+  local existing_ip="${SSH_TG_CFG_VPS_IP}"
+  local existing_cd="${SSH_TG_CFG_COOLDOWN_SEC:-${SSH_TG_DEFAULT_COOLDOWN}}"
+  local existing_geo="${SSH_TG_CFG_GEOIP:-1}"
+  local existing_logout="${SSH_TG_CFG_NOTIFY_LOGOUT:-0}"
+  local existing_ignore_ips="${SSH_TG_CFG_IGNORE_IPS}"
+  local existing_ignore_users="${SSH_TG_CFG_IGNORE_USERS}"
+  local api_base="${SSH_TG_CFG_API_BASE:-${SSH_TG_DEFAULT_API_BASE}}"
+
+  print_section_title "SSH 登录 Telegram 通知 · 一键配置向导"
+  say "本向导会带你完成 Bot Token、Chat ID 获取与 PAM 登录钩子配置。"
+  say "提示：通知采用 PAM optional + 后台异步发送，绝不会拖慢或阻断你的 SSH 登录。"
+  print_divider
+
+  # Step 1: API Base (advanced / reverse proxy)
+  say "【第 1 步】Telegram API 地址（国内机器或直连不通时可填反代）"
+  local input_api=""
+  prompt_read -p "Telegram API 地址 [${api_base}]: " input_api || return 0
+  if [ -n "${input_api}" ]; then
+    if ! ssh_tg_is_valid_api_base "${input_api}"; then
+      err "API 地址格式无效（需以 http:// 或 https:// 开头）。"
+      return 1
+    fi
+    api_base="$(ssh_tg_normalize_api_base "${input_api}")"
+  fi
+
+  # Step 2: Bot Token
+  printf '\n'
+  say "【第 2 步】获取并填写 Bot Token"
+  say "  1. 在 Telegram 搜索并打开 @BotFather"
+  say "  2. 发送 /newbot，按提示输入机器人名称和以 bot 结尾的用户名"
+  say "  3. 复制返回的 HTTP API Token（形如 123456789:AAxxxxxx...）"
+  say "  4. 重要：点开你的新机器人并点击 Start（或拉进群组），否则无法发消息"
+
+  local token=""
+  local bot_username=""
+  while true; do
+    local input_token=""
+    if [ -n "${existing_token}" ]; then
+      prompt_read -p "Bot Token [回车沿用当前 $(ssh_tg_mask_token "${existing_token}")]: " input_token || return 0
+      token="${input_token:-${existing_token}}"
+    else
+      prompt_read -p "请输入 Bot Token: " input_token || return 0
+      token="${input_token}"
+    fi
+    token="$(printf '%s' "${token}" | tr -d '[:space:]')"
+
+    if [ -z "${token}" ]; then
+      warn "Bot Token 不能为空（输入 q 取消）。"
+      continue
+    fi
+    if [ "${token}" = "q" ] || [ "${token}" = "Q" ]; then
+      warn "已取消配置。"
+      return 0
+    fi
+    if ! ssh_tg_is_valid_token "${token}"; then
+      warn "Token 格式看起来不对（应为 数字:字母数字下划线短横线），请重新粘贴。"
+      continue
+    fi
+
+    say "正在校验 Bot Token..."
+    SSH_TG_LAST_API_ERROR=""
+    if bot_username="$(ssh_tg_verify_bot_token_online "${token}" "${api_base}")"; then
+      if [ -n "${bot_username}" ]; then
+        ok "Token 校验通过！机器人: @${bot_username} (https://t.me/${bot_username})"
+      else
+        ok "Token 校验通过！"
+      fi
+      break
+    else
+      warn "在线校验失败：$(ssh_tg_explain_api_error "${SSH_TG_LAST_API_ERROR}")"
+      local retry_choice=""
+      prompt_read -p "请选择 [r]重试 / [p]修改API反代 / [s]跳过校验继续 / [q]退出 [r]: " retry_choice || return 0
+      case "${retry_choice:-r}" in
+        p|P)
+          prompt_read -p "请输入新的 Telegram API 地址 [${api_base}]: " input_api || return 0
+          if [ -n "${input_api}" ] && ssh_tg_is_valid_api_base "${input_api}"; then
+            api_base="$(ssh_tg_normalize_api_base "${input_api}")"
+          fi
+          ;;
+        s|S)
+          warn "已跳过在线校验，继续配置。"
+          break
+          ;;
+        q|Q)
+          warn "已取消配置。"
+          return 0
+          ;;
+      esac
+    fi
+  done
+
+  # Step 3: Chat ID (Auto-detect + manual fallback)
+  printf '\n'
+  say "【第 3 步】获取并填写 Chat ID（接收通知的个人或群组 ID）"
+  say "  方式 A（推荐自动识别）："
+  if [ -n "${bot_username}" ]; then
+    say "    现在用 Telegram 打开 https://t.me/${bot_username} 发送任意消息（如 hi 或 /start），"
+  else
+    say "    现在用 Telegram 打开你的机器人发送任意消息（如 hi 或 /start），"
+  fi
+  say "    如果想发到群组，把机器人拉进群并在群里发一条消息，然后回来按回车自动识别。"
+  say "  方式 B（手动获取）："
+  say "    个人 ID 可在 Telegram 搜索 @userinfobot 或 @getmyid_bot 点击 Start 查看；"
+  say "    群组/频道 ID 通常以 - 或 -100 开头。"
+
+  local chat_id=""
+  while true; do
+    local mode_hint="回车=自动识别, m=手动输入"
+    if [ -n "${existing_chat}" ]; then
+      mode_hint="回车=沿用(${existing_chat}), a=自动识别, m=手动输入"
+    fi
+    local cid_action=""
+    prompt_read -p "获取 Chat ID (${mode_hint}): " cid_action || return 0
+
+    if [ -z "${cid_action}" ] && [ -n "${existing_chat}" ]; then
+      chat_id="${existing_chat}"
+      break
+    fi
+
+    if [ "${cid_action}" = "m" ] || [ "${cid_action}" = "M" ]; then
+      local manual_id=""
+      prompt_read -p "请手动输入 Chat ID（数字，群组含负号如 -100xxxx）: " manual_id || return 0
+      manual_id="$(printf '%s' "${manual_id}" | tr -d '[:space:]')"
+      if ssh_tg_is_valid_chat_id "${manual_id}"; then
+        chat_id="${manual_id}"
+        break
+      fi
+      warn "Chat ID 必须是纯数字（群组可带前缀负号 -）。"
+      continue
+    fi
+
+    if [ -z "${cid_action}" ] || [ "${cid_action}" = "a" ] || [ "${cid_action}" = "A" ]; then
+      say "正在从 Telegram 获取最近对话..."
+      local upd_resp=""
+      upd_resp="$(curl -sS --connect-timeout 5 --max-time 8 "${api_base}/bot${token}/getUpdates?limit=20" 2>&1 || true)"
+      if ! ssh_tg_json_is_ok "${upd_resp}"; then
+        warn "自动识别失败：$(ssh_tg_explain_api_error "${upd_resp}")"
+        say "你可以输入 m 改用手动输入。"
+        continue
+      fi
+
+      local chats_tsv=""
+      chats_tsv="$(ssh_tg_parse_getupdates_chats "${upd_resp}")"
+      if [ -z "${chats_tsv}" ]; then
+        warn "暂未检测到任何消息记录。"
+        say "请先在 Telegram 给你的机器人发送一条消息（如 hi），再回来按回车重试；或输入 m 手动填写。"
+        continue
+      fi
+
+      say "检测到以下会话："
+      local idx=0
+      local cid_list=()
+      local c_id="" c_type="" c_label=""
+      while IFS=$'\t' read -r c_id c_type c_label; do
+        [ -n "${c_id}" ] || continue
+        idx=$((idx + 1))
+        cid_list+=("${c_id}")
+        printf '  [%d] %-8s | %s | ID: %s\n' "${idx}" "$(ssh_tg_chat_type_cn "${c_type}")" "${c_label}" "${c_id}"
+      done <<< "${chats_tsv}"
+
+      local pick=""
+      prompt_read -p "请选择序号 [1]（或输入 r 刷新 / m 手动输入）: " pick || return 0
+      pick="${pick:-1}"
+      if [ "${pick}" = "r" ] || [ "${pick}" = "R" ]; then
+        continue
+      elif [ "${pick}" = "m" ] || [ "${pick}" = "M" ]; then
+        prompt_read -p "请手动输入 Chat ID: " manual_id || return 0
+        manual_id="$(printf '%s' "${manual_id}" | tr -d '[:space:]')"
+        if ssh_tg_is_valid_chat_id "${manual_id}"; then
+          chat_id="${manual_id}"
+          break
+        fi
+        warn "Chat ID 格式无效。"
+        continue
+      elif printf '%s' "${pick}" | grep -Eq '^[0-9]+$' && [ "${pick}" -ge 1 ] && [ "${pick}" -le "${#cid_list[@]}" ]; then
+        chat_id="${cid_list[$((pick - 1))]}"
+        ok "已选择 Chat ID: ${chat_id}"
+        break
+      else
+        warn "无效选择，请重新输入。"
+      fi
+    elif ssh_tg_is_valid_chat_id "${cid_action}"; then
+      chat_id="${cid_action}"
+      break
+    else
+      warn "输入无效，请按提示操作或直接输入纯数字 Chat ID。"
+    fi
+  done
+
+  # Optional thread ID (for supergroup topics)
+  local thread_id="${existing_thread}"
+  case "${chat_id}" in
+    -100*)
+      local input_thread=""
+      prompt_read -p "超级群组话题 ID (可选，不填默认主群) [${thread_id:-无}]: " input_thread || return 0
+      if [ "${input_thread}" = "-" ] || [ "${input_thread}" = "none" ]; then
+        thread_id=""
+      elif [ -n "${input_thread}" ]; then
+        if ssh_tg_is_valid_thread_id "${input_thread}"; then
+          thread_id="${input_thread}"
+        else
+          warn "话题 ID 必须为纯数字，已忽略。"
+        fi
+      fi
+      ;;
+    *)
+      thread_id=""
+      ;;
+  esac
+
+  # Step 4: Node label, VPS IP, Cooldown & Preferences
+  printf '\n'
+  say "【第 4 步】通知参数与防刷屏设置"
+
+  local node_label=""
+  prompt_read -p "服务器备注名（方便区分多台 VPS）[默认 ${existing_label}]: " node_label || return 0
+  node_label="${node_label:-${existing_label}}"
+
+  local detected_ip="${existing_ip}"
+  if [ -z "${detected_ip}" ] || [ "${detected_ip}" = "unknown" ]; then
+    say "正在检测本机公网 IP..."
+    detected_ip="$(ssh_tg_detect_public_ip)"
+  fi
+  local vps_ip=""
+  prompt_read -p "本机公网 IP 显示值 [${detected_ip}]: " vps_ip || return 0
+  vps_ip="${vps_ip:-${detected_ip}}"
+
+  local cooldown_sec="${existing_cd}"
+  while true; do
+    local cd_input=""
+    prompt_read -p "同 IP 冷却时间（防刷屏，支持 30m / 1800 / 1h / 0关闭）[默认 $(ssh_tg_format_cooldown "${cooldown_sec}")]: " cd_input || return 0
+    if [ -z "${cd_input}" ]; then
+      break
+    fi
+    local parsed_cd=""
+    if parsed_cd="$(ssh_tg_parse_cooldown_seconds "${cd_input}")"; then
+      cooldown_sec="${parsed_cd}"
+      break
+    fi
+    warn "格式无效，请输入如 30m、1800、1h 或 0。"
+  done
+
+  local geoip="${existing_geo}"
+  local geo_default="Y/n"
+  [ "${geoip}" = "0" ] && geo_default="y/N"
+  local geo_input=""
+  prompt_read -p "是否异步查询登录来源 IP 归属地（2秒超时，失败自动跳过）？[${geo_default}]: " geo_input || return 0
+  case "${geo_input}" in
+    y|Y) geoip="1" ;;
+    n|N) geoip="0" ;;
+  esac
+
+  local notify_logout="${existing_logout}"
+  local logout_default="y/N"
+  [ "${notify_logout}" = "1" ] && logout_default="Y/n"
+  local logout_input=""
+  prompt_read -p "是否同时开启 SSH 退出会话提醒？[${logout_default}]: " logout_input || return 0
+  case "${logout_input}" in
+    y|Y) notify_logout="1" ;;
+    n|N) notify_logout="0" ;;
+  esac
+
+  local ignore_ips="${existing_ignore_ips}"
+  local ips_input=""
+  prompt_read -p "免通知来源 IP 白名单（逗号分隔，填 - 清空）[当前: ${ignore_ips:-无}]: " ips_input || return 0
+  if [ "${ips_input}" = "-" ]; then
+    ignore_ips=""
+  elif [ -n "${ips_input}" ]; then
+    ignore_ips="$(ssh_tg_normalize_list "${ips_input}")"
+  fi
+
+  local ignore_users="${existing_ignore_users}"
+  local users_input=""
+  prompt_read -p "免通知登录用户白名单（逗号分隔，填 - 清空）[当前: ${ignore_users:-无}]: " users_input || return 0
+  if [ "${users_input}" = "-" ]; then
+    ignore_users=""
+  elif [ -n "${users_input}" ]; then
+    ignore_users="$(ssh_tg_normalize_list "${users_input}")"
+  fi
+
+  # Step 5: Save, install, hook PAM, check UsePAM & legacy script, send test
+  printf '\n'
+  say "【第 5 步】写入配置并启用 PAM 登录钩子..."
+  ssh_tg_write_config "1" "${token}" "${chat_id}" "${thread_id}" "${node_label}" "${vps_ip}" "${cooldown_sec}" "${geoip}" "${notify_logout}" "${ignore_ips}" "${ignore_users}" "${api_base}"
+  ssh_tg_install_scripts
+  ssh_tg_enable_pam_hook
+  ok "配置已保存至 ${SSH_TG_CONF_FILE} (权限 600)，PAM 钩子已生效。"
+
+  if ssh_tg_legacy_pam_exists; then
+    warn "检测到 /etc/pam.d/sshd 中存在旧版 /usr/local/bin/ssh-login-tg.sh 钩子，同时保留会导致每次登录收到两条重复通知。"
+    local rm_legacy=""
+    prompt_read -p "是否自动清理旧版 PAM 钩子（保留备份）？[Y/n]: " rm_legacy || true
+    case "${rm_legacy}" in
+      n|N) warn "已保留旧版 PAM 钩子。" ;;
+      *)
+        ssh_tg_remove_legacy_pam_hook
+        ok "已清理旧版 ssh-login-tg.sh PAM 钩子。"
+        ;;
+    esac
+  fi
+
+  ssh_tg_check_and_fix_usepam
+
+  printf '\n'
+  say "正在发送一条测试通知以验证配置..."
+  ssh_tg_run_test_send || true
+}
+
+option_ssh_tg_edit_settings() {
+  if ! ssh_tg_load_config; then
+    warn "尚未配置 SSH 登录 Telegram 通知，请先运行「1. 一键配置向导」。"
+    return 0
+  fi
+
+  local choice=""
+  while true; do
+    clear 2>/dev/null || true
+    print_logo
+    print_section_title "修改 SSH Telegram 通知配置"
+    say "  1. 服务器备注名 : ${SSH_TG_CFG_NODE_LABEL:-$(hostname 2>/dev/null || echo unknown)}"
+    say "  2. 本机公网 IP  : ${SSH_TG_CFG_VPS_IP:-unknown}"
+    say "  3. 同 IP 冷却   : $(ssh_tg_format_cooldown "${SSH_TG_CFG_COOLDOWN_SEC}")"
+    say "  4. IP 归属地    : $([ "${SSH_TG_CFG_GEOIP}" = "1" ] && echo '已开启' || echo '已关闭')"
+    say "  5. 退出提醒     : $([ "${SSH_TG_CFG_NOTIFY_LOGOUT}" = "1" ] && echo '已开启' || echo '已关闭')"
+    say "  6. IP 白名单    : ${SSH_TG_CFG_IGNORE_IPS:-无}"
+    say "  7. 用户白名单   : ${SSH_TG_CFG_IGNORE_USERS:-无}"
+    say "  8. 话题 ID      : ${SSH_TG_CFG_THREAD_ID:-无}"
+    say "  9. API 反代地址 : ${SSH_TG_CFG_API_BASE}"
+    print_divider
+    menu_back_item
+    print_divider
+    prompt_read -p "请选择要修改的项 [0-9]: " choice || return 0
+    printf '\n'
+
+    local val=""
+    local changed=0
+    case "${choice}" in
+      1)
+        prompt_read -p "新的服务器备注名 [${SSH_TG_CFG_NODE_LABEL}]: " val || return 0
+        if [ -n "${val}" ]; then SSH_TG_CFG_NODE_LABEL="${val}"; changed=1; fi
+        ;;
+      2)
+        local auto_ip=""
+        auto_ip="$(ssh_tg_detect_public_ip)"
+        prompt_read -p "新的本机公网 IP [回车使用自动检测 ${auto_ip}]: " val || return 0
+        SSH_TG_CFG_VPS_IP="${val:-${auto_ip}}"
+        changed=1
+        ;;
+      3)
+        prompt_read -p "新的同 IP 冷却时间（如 30m / 1800 / 1h / 0）: " val || return 0
+        local parsed=""
+        if parsed="$(ssh_tg_parse_cooldown_seconds "${val}")"; then
+          SSH_TG_CFG_COOLDOWN_SEC="${parsed}"
+          changed=1
+        else
+          warn "格式无效。"
+        fi
+        ;;
+      4)
+        if [ "${SSH_TG_CFG_GEOIP}" = "1" ]; then SSH_TG_CFG_GEOIP="0"; else SSH_TG_CFG_GEOIP="1"; fi
+        changed=1
+        ;;
+      5)
+        if [ "${SSH_TG_CFG_NOTIFY_LOGOUT}" = "1" ]; then SSH_TG_CFG_NOTIFY_LOGOUT="0"; else SSH_TG_CFG_NOTIFY_LOGOUT="1"; fi
+        changed=1
+        ;;
+      6)
+        prompt_read -p "免通知 IP 白名单（逗号分隔，填 - 清空）: " val || return 0
+        if [ "${val}" = "-" ]; then
+          SSH_TG_CFG_IGNORE_IPS=""
+          changed=1
+        elif [ -n "${val}" ]; then
+          SSH_TG_CFG_IGNORE_IPS="$(ssh_tg_normalize_list "${val}")"
+          changed=1
+        fi
+        ;;
+      7)
+        prompt_read -p "免通知用户白名单（逗号分隔，填 - 清空）: " val || return 0
+        if [ "${val}" = "-" ]; then
+          SSH_TG_CFG_IGNORE_USERS=""
+          changed=1
+        elif [ -n "${val}" ]; then
+          SSH_TG_CFG_IGNORE_USERS="$(ssh_tg_normalize_list "${val}")"
+          changed=1
+        fi
+        ;;
+      8)
+        prompt_read -p "超级群组话题 ID（纯数字，填 - 清空）: " val || return 0
+        if [ "${val}" = "-" ]; then
+          SSH_TG_CFG_THREAD_ID=""
+          changed=1
+        elif ssh_tg_is_valid_thread_id "${val}" && [ -n "${val}" ]; then
+          SSH_TG_CFG_THREAD_ID="${val}"
+          changed=1
+        else
+          warn "话题 ID 必须是纯数字。"
+        fi
+        ;;
+      9)
+        prompt_read -p "Telegram API 地址 [回车恢复默认 ${SSH_TG_DEFAULT_API_BASE}]: " val || return 0
+        val="${val:-${SSH_TG_DEFAULT_API_BASE}}"
+        if ssh_tg_is_valid_api_base "${val}"; then
+          SSH_TG_CFG_API_BASE="$(ssh_tg_normalize_api_base "${val}")"
+          changed=1
+        else
+          warn "API 地址必须以 http:// 或 https:// 开头。"
+        fi
+        ;;
+      0) return 0 ;;
+      *) warn "无效选项。" ;;
+    esac
+
+    if [ "${changed}" -eq 1 ]; then
+      ssh_tg_write_config "${SSH_TG_CFG_ENABLED}" "${SSH_TG_CFG_TOKEN}" "${SSH_TG_CFG_CHAT_ID}" "${SSH_TG_CFG_THREAD_ID}" "${SSH_TG_CFG_NODE_LABEL}" "${SSH_TG_CFG_VPS_IP}" "${SSH_TG_CFG_COOLDOWN_SEC}" "${SSH_TG_CFG_GEOIP}" "${SSH_TG_CFG_NOTIFY_LOGOUT}" "${SSH_TG_CFG_IGNORE_IPS}" "${SSH_TG_CFG_IGNORE_USERS}" "${SSH_TG_CFG_API_BASE}"
+      ok "配置已更新并立即生效。"
+    fi
+    pause
+  done
+}
+
+option_ssh_tg_toggle_enabled() {
+  if ! ssh_tg_load_config; then
+    warn "尚未配置 SSH 登录 Telegram 通知，请先运行「1. 一键配置向导」。"
+    return 0
+  fi
+
+  if [ "${SSH_TG_CFG_ENABLED}" = "1" ] && ssh_tg_pam_is_enabled; then
+    SSH_TG_CFG_ENABLED="0"
+    ssh_tg_write_config "${SSH_TG_CFG_ENABLED}" "${SSH_TG_CFG_TOKEN}" "${SSH_TG_CFG_CHAT_ID}" "${SSH_TG_CFG_THREAD_ID}" "${SSH_TG_CFG_NODE_LABEL}" "${SSH_TG_CFG_VPS_IP}" "${SSH_TG_CFG_COOLDOWN_SEC}" "${SSH_TG_CFG_GEOIP}" "${SSH_TG_CFG_NOTIFY_LOGOUT}" "${SSH_TG_CFG_IGNORE_IPS}" "${SSH_TG_CFG_IGNORE_USERS}" "${SSH_TG_CFG_API_BASE}"
+    ssh_tg_disable_pam_hook
+    ok "已暂停 SSH 登录 Telegram 通知（配置已保留，可随时重新启用）。"
+  else
+    SSH_TG_CFG_ENABLED="1"
+    ssh_tg_write_config "${SSH_TG_CFG_ENABLED}" "${SSH_TG_CFG_TOKEN}" "${SSH_TG_CFG_CHAT_ID}" "${SSH_TG_CFG_THREAD_ID}" "${SSH_TG_CFG_NODE_LABEL}" "${SSH_TG_CFG_VPS_IP}" "${SSH_TG_CFG_COOLDOWN_SEC}" "${SSH_TG_CFG_GEOIP}" "${SSH_TG_CFG_NOTIFY_LOGOUT}" "${SSH_TG_CFG_IGNORE_IPS}" "${SSH_TG_CFG_IGNORE_USERS}" "${SSH_TG_CFG_API_BASE}"
+    ssh_tg_install_scripts
+    ssh_tg_enable_pam_hook
+    ssh_tg_check_and_fix_usepam
+    ok "已启用 SSH 登录 Telegram 通知。"
+  fi
+}
+
+option_ssh_tg_status_and_logs() {
+  print_section_title "SSH 登录 Telegram 通知 · 状态与日志"
+
+  local usepam_status=""
+  usepam_status="$(effective_sshd_status usepam)"
+  say "  运行状态  : $(get_ssh_tg_summary)"
+  say "  PAM 钩子  : $(ssh_tg_pam_is_enabled && echo "已挂载 (${SSH_TG_PAM_FILE})" || echo "未挂载")"
+  say "  UsePAM    : ${usepam_status}"
+  if ssh_tg_legacy_pam_exists; then
+    warn "  旧版钩子  : 检测到 /usr/local/bin/ssh-login-tg.sh（建议重新运行向导清理以避免重复通知）"
+  fi
+
+  if ssh_tg_load_config; then
+    print_divider
+    say "  Bot Token : $(ssh_tg_mask_token "${SSH_TG_CFG_TOKEN}")"
+    say "  Chat ID   : ${SSH_TG_CFG_CHAT_ID}"
+    [ -n "${SSH_TG_CFG_THREAD_ID}" ] && say "  话题 ID   : ${SSH_TG_CFG_THREAD_ID}"
+    say "  节点备注  : ${SSH_TG_CFG_NODE_LABEL:-$(hostname 2>/dev/null || echo unknown)}"
+    say "  VPS IP    : ${SSH_TG_CFG_VPS_IP:-unknown}"
+    say "  去重冷却  : $(ssh_tg_format_cooldown "${SSH_TG_CFG_COOLDOWN_SEC}")"
+    say "  IP 归属地 : $([ "${SSH_TG_CFG_GEOIP}" = "1" ] && echo '开启' || echo '关闭')"
+    say "  退出提醒  : $([ "${SSH_TG_CFG_NOTIFY_LOGOUT}" = "1" ] && echo '开启' || echo '关闭')"
+    say "  IP 白名单 : ${SSH_TG_CFG_IGNORE_IPS:-无}"
+    say "  用户白名单: ${SSH_TG_CFG_IGNORE_USERS:-无}"
+    say "  API 地址  : ${SSH_TG_CFG_API_BASE}"
+  else
+    say "  配置文件  : 尚未创建"
+  fi
+
+  local last_file="${SSH_TG_STATE_DIR}/last_login.tsv"
+  if [ -r "${last_file}" ] || ssh_tg_run_priv test -r "${last_file}" 2>/dev/null; then
+    local l_epoch="" l_time="" l_ip="" l_user=""
+    IFS=$'\t' read -r l_epoch l_time l_ip l_user <<< "$(ssh_tg_run_priv cat "${last_file}" 2>/dev/null || true)"
+    if [ -n "${l_time}" ] && [ -n "${l_ip}" ]; then
+      say "  上次记录  : ${l_time} | ${l_ip} (${l_user:-unknown})"
+    fi
+  fi
+
+  print_divider
+  say "最近日志 (${SSH_TG_LOG_FILE}):"
+  if [ -f "${SSH_TG_LOG_FILE}" ] || ssh_tg_run_priv test -f "${SSH_TG_LOG_FILE}" 2>/dev/null; then
+    ssh_tg_run_priv tail -n 25 "${SSH_TG_LOG_FILE}" 2>/dev/null || true
+  else
+    say "  (暂无日志记录)"
+  fi
+}
+
+option_ssh_tg_uninstall() {
+  warn "此操作将移除 SSH 登录 Telegram 通知的 PAM 钩子、脚本、配置、状态记录与日志。"
+  local confirm=""
+  prompt_read -p "确认彻底卸载 SSH 登录 Telegram 通知？[y/N]: " confirm || return 0
+  case "${confirm}" in
+    y|Y) ;;
+    *)
+      warn "已取消卸载。"
+      return 0
+      ;;
+  esac
+
+  ssh_tg_disable_pam_hook || true
+  ssh_tg_run_priv rm -rf "${SSH_TG_CONF_DIR}" "${SSH_TG_BIN_DIR}" "${SSH_TG_STATE_DIR}"
+  ssh_tg_run_priv rm -f "${SSH_TG_LOG_FILE}"
+
+  if ssh_tg_legacy_pam_exists; then
+    local rm_legacy=""
+    prompt_read -p "检测到旧版 /usr/local/bin/ssh-login-tg.sh PAM 钩子，是否一并清理？[y/N]: " rm_legacy || true
+    case "${rm_legacy}" in
+      y|Y)
+        ssh_tg_remove_legacy_pam_hook || true
+        ok "已一并清理旧版 PAM 钩子。"
+        ;;
+    esac
+  fi
+
+  ok "SSH 登录 Telegram 通知已彻底卸载。"
+}
+
+ssh_tg_menu_loop() {
+  local choice=""
+  while true; do
+    clear 2>/dev/null || true
+    print_logo
+    print_section_title "SSH 登录 Telegram 通知"
+    say "  当前状态 : $(get_ssh_tg_summary)"
+    say "  UsePAM   : $(effective_sshd_status usepam)    冷却默认 : 同 IP 30 分钟不重复发"
+    print_divider
+    menu_item "1" "一键配置向导（含 Token / Chat ID 获取教程）"
+    menu_item "2" "发送测试通知"
+    menu_item "3" "修改通知配置（备注 / 冷却 / 归属地 / 白名单 / 反代）"
+    menu_item "4" "启用 / 暂停通知（保留配置）"
+    menu_item "5" "查看配置、诊断与最近日志"
+    menu_item "6" "卸载 SSH 登录通知"
+    menu_back_item
+    print_divider
+    prompt_read -p "请输入你的选择: " choice || return 0
+    printf '\n'
+    case "${choice}" in
+      1) option_ssh_tg_wizard || true; pause ;;
+      2) ssh_tg_run_test_send || true; pause ;;
+      3) option_ssh_tg_edit_settings || true ;;
+      4) option_ssh_tg_toggle_enabled || true; pause ;;
+      5) option_ssh_tg_status_and_logs || true; pause ;;
+      6) option_ssh_tg_uninstall || true; pause ;;
+      0) return 0 ;;
+      *) warn "无效选项，请重新输入。"; pause ;;
+    esac
+  done
+}
+
 option_disable_password_login() {
   say "请先确保你已经在新终端里测试过公钥登录。"
   prompt_read -p "确认关闭密码登录？[y/N]: " confirm
@@ -3801,6 +5305,7 @@ ssh_menu_loop() {
       7) option_view_authorized_keys || true ;;
       8) option_disable_password_login || true ;;
       9) option_enable_password_login || true ;;
+      10) ssh_tg_menu_loop; continue ;;
       0) return 0 ;;
       *) warn "无效选项，请重新输入。" ;;
     esac
