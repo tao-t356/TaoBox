@@ -10,7 +10,6 @@ REPO_SLUG="tao-t356/TaoBox"
 REPO_RAW_BASE="https://raw.githubusercontent.com/${REPO_SLUG}/main"
 SPEED_SLAYER_VERSION="v1.0.0-taobox.6"
 PROJECT_URL="https://github.com/${REPO_SLUG}"
-DEFAULT_JSHOOK="123"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo .)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd 2>/dev/null || echo .)"
 
@@ -79,23 +78,16 @@ confirm_action() {
   [[ "$ans" =~ ^[Yy]$ ]]
 }
 
-get_effective_jshook() {
-  printf '%s' "${JSHOOK:-${DEFAULT_JSHOOK}}"
-}
-
 download_repo_file() {
   local repo_path="$1"
   local out="$2"
-  local jshook=""
   local ts=""
 
-  jshook="$(get_effective_jshook)"
   ts="$(date +%s)"
 
   if curl -fsSL \
     -H "Accept: application/vnd.github.raw" \
     -H "Cache-Control: no-cache" \
-    -H "jshook: ${jshook}" \
     "https://api.github.com/repos/${REPO_SLUG}/contents/${repo_path}?ref=main&ts=${ts}" \
     -o "$out"; then
     return 0
@@ -103,7 +95,6 @@ download_repo_file() {
 
   curl -fsSL \
     -H "Cache-Control: no-cache" \
-    -H "jshook: ${jshook}" \
     "${REPO_RAW_BASE}/${repo_path}?${ts}" \
     -o "$out"
 }
@@ -313,18 +304,15 @@ xanmod_pkg_available() {
 
 download_xanmod_gpg_key() {
   local key_tmp="$1"
-  local jshook
-  jshook="$(get_effective_jshook)"
 
   # 官方 dl.xanmod.org 近期可能触发 Cloudflare challenge，先按官方地址尝试，
   # 失败后自动切换到已知 GitHub raw 镜像，避免整个一键流程卡死在 GPG key。
-  if wget -qO "$key_tmp" --header="jshook: ${jshook}" "https://dl.xanmod.org/archive.key"; then
+  if wget -qO "$key_tmp" "https://dl.xanmod.org/archive.key"; then
     [ -s "$key_tmp" ] && return 0
   fi
 
   warn "XanMod 官方 GPG key 下载失败，尝试 GitHub 镜像源。"
   wget -qO "$key_tmp" \
-    --header="jshook: ${jshook}" \
     "https://raw.githubusercontent.com/kejilion/sh/main/archive.key"
   [ -s "$key_tmp" ]
 }

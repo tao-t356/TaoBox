@@ -58,11 +58,6 @@ def parse_args() -> argparse.Namespace:
         help="GitHub username whose public keys will be fetched from https://github.com/<user>.keys",
     )
     parser.add_argument(
-        "--jshook",
-        default="",
-        help="Header value used when fetching real domains in this local environment.",
-    )
-    parser.add_argument(
         "--public-key-file",
         help="Read public keys from a local file instead of GitHub.",
     )
@@ -100,14 +95,12 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def fetch_github_keys(username: str, jshook: str) -> str:
+def fetch_github_keys(username: str) -> str:
     if not username:
         raise ValueError("--github-user is required when --source github is used.")
 
     url = f"https://github.com/{username}.keys"
     headers = {"User-Agent": "vps-ssh-fleet"}
-    if jshook:
-        headers["jshook"] = jshook
 
     request = urllib.request.Request(url, headers=headers)
     try:
@@ -129,7 +122,7 @@ def fetch_github_keys(username: str, jshook: str) -> str:
 
 def load_public_keys(args: argparse.Namespace) -> str:
     if args.source == "github":
-        return fetch_github_keys(args.github_user or "", args.jshook or "")
+        return fetch_github_keys(args.github_user or "")
 
     if not args.public_key_file:
         raise ValueError("--public-key-file is required when --source local is used.")

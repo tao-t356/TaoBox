@@ -31,6 +31,9 @@ jobs:
       - name: Validate VPS bootstrap shell script
         run: bash -n ./bootstrap-vps.sh
 
+      - name: Validate short launcher shell script
+        run: bash -n ./f
+
       - name: Validate uninstall shell script
         run: bash -n ./scripts/uninstall-taobox.sh
 

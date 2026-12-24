@@ -6,90 +6,40 @@ TaoBox 是一个面向 VPS 的一体化命令行工具箱，入口脚本会安�
 
 ## 当前版本
 
-- TaoBox VPS Toolbox：`v0.17.0`
+- TaoBox VPS Toolbox：`v0.17.1`
 - TaoBox Speed：`v1.0.0-taobox.6`
 - 默认安装路径：`~/ssh-key-menu.sh`
 - 默认快捷命令：`f`
 
 ## 快速安装 / 更新
 
-> 当前 CTF/受控网络环境访问 GitHub 时需要携带 `jshook` 请求头。下面命令默认使用 `JSHOOK` 环境变量；未设置时使用脚本默认值 `123`。
-
-启动策略：先使用 `curl`，没有 `curl` 时改用 `wget`；如果两者都没有，且当前是使用 `apt-get` 的 root 环境，则先安装 `curl` 再下载。此时安装脚本尚未下载，不能依靠脚本自身补装下载工具。其他环境请先安装 `curl` / `wget`，或手动传入脚本文件后运行。
-
-### 一键运行脚本
-
-最简单的启动方式：
+### 一键启动（推荐 · 最短命令）
 
 ```bash
-(
-  set -euo pipefail
-  jshook="${JSHOOK:-123}"
-  url="https://raw.githubusercontent.com/tao-t356/TaoBox/main/bootstrap-vps.sh"
-
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -H "jshook: ${jshook}" "${url}" | bash
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO- --header="jshook: ${jshook}" "${url}" | bash
-  elif command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-    apt-get update
-    apt-get install -y curl
-    curl -fsSL -H "jshook: ${jshook}" "${url}" | bash
-  else
-    echo "未找到 curl 或 wget；请先安装其中一个，或手动传入 bootstrap-vps.sh。" >&2
-    exit 1
-  fi
-)
+curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/f | bash
 ```
 
-如果你的环境使用其他 `jshook` 值，先设置环境变量，再运行上面的命令：
+> 短入口 `f` 会优先通过 GitHub API + 时间戳拉取最新 `bootstrap-vps.sh`（自动防缓存），失败时自动回退到 raw 地址。
+
+### 直接运行 `bootstrap-vps.sh`
 
 ```bash
-export JSHOOK="<YOUR_JSHOOK>"
+curl -fsSL https://raw.githubusercontent.com/tao-t356/TaoBox/main/bootstrap-vps.sh | bash
 ```
 
-### 防缓存安装方式
-
-推荐使用 GitHub API + 时间戳安装，避免 `raw.githubusercontent.com` 缓存导致拉到旧版本：
+如果系统没有 `curl`，可使用 `wget`：
 
 ```bash
-(
-  set -euo pipefail
-  jshook="${JSHOOK:-123}"
-  url="https://api.github.com/repos/tao-t356/TaoBox/contents/bootstrap-vps.sh?ref=main&ts=$(date +%s)"
-  tmp="$(mktemp)"
-  trap 'rm -f "${tmp}"' EXIT
-
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL \
-      -H "Accept: application/vnd.github.raw" \
-      -H "Cache-Control: no-cache" \
-      -H "jshook: ${jshook}" \
-      "${url}" -o "${tmp}"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -qO "${tmp}" \
-      --header="Accept: application/vnd.github.raw" \
-      --header="Cache-Control: no-cache" \
-      --header="jshook: ${jshook}" \
-      "${url}"
-  elif command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-    apt-get update
-    apt-get install -y curl
-    curl -fsSL \
-      -H "Accept: application/vnd.github.raw" \
-      -H "Cache-Control: no-cache" \
-      -H "jshook: ${jshook}" \
-      "${url}" -o "${tmp}"
-  else
-    echo "未找到 curl 或 wget；请先安装其中一个，或手动传入 bootstrap-vps.sh。" >&2
-    exit 1
-  fi
-
-  bash "${tmp}"
-)
+wget -qO- https://github.com/tao-t356/TaoBox/raw/main/f | bash
 ```
 
-安装完成后，直接输入：
+如果极简系统两者都没有（Debian/Ubuntu root）：
+
+```bash
+apt-get update && apt-get install -y curl && curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/f | bash
+```
+
+安装完成后，以后直接输入：
 
 ```bash
 f
@@ -102,16 +52,13 @@ f
 卸载菜单本身（不会删除通过 TaoBox 安装的服务和业务数据）：
 
 ```bash
-curl -fsSL -H "jshook: ${JSHOOK:-123}" \
-  https://raw.githubusercontent.com/tao-t356/TaoBox/main/scripts/uninstall-taobox.sh | bash
+curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/scripts/uninstall-taobox.sh | bash
 ```
 
 如需无交互卸载，可将参数传给管道中的 Bash：
 
 ```bash
-curl -fsSL -H "jshook: ${JSHOOK:-123}" \
-  https://raw.githubusercontent.com/tao-t356/TaoBox/main/scripts/uninstall-taobox.sh \
-  | bash -s -- --yes
+curl -fsSL https://github.com/tao-t356/TaoBox/raw/main/scripts/uninstall-taobox.sh | bash -s -- --yes
 ```
 
 ## 主菜单
@@ -157,7 +104,7 @@ curl -fsSL -H "jshook: ${JSHOOK:-123}" \
 - 仓库：`https://github.com/tao-t356/vless-xhttp-reality-self`
 - 上游入口：`https://raw.githubusercontent.com/tao-t356/vless-xhttp-reality-self/main/install.sh`
 - 对接方式：每次选择菜单 2 都重新下载并执行上游 `main/install.sh`
-- 下载方式：优先使用 GitHub Contents API + 时间戳防缓存并携带 `jshook`，失败时重试同一个上游 raw 地址
+- 下载方式：优先使用 GitHub Contents API + 时间戳防缓存，失败时重试同一个上游 raw 地址
 
 TaoBox 不再复制上游 `dist` 安装、sidecar 判断或固定版本回退逻辑。协议、安装方式和菜单内容全部以上游当前版本为准，因此上游更新后无需再同步修改 TaoBox 菜单 2。
 
@@ -242,10 +189,10 @@ WARP 通过委托上游 fscarmen WARP 菜单实现，进入后由该菜单选择
 
 - `https://gitlab.com/fscarmen/warp/-/raw/main/menu.sh`
 
-下载沿用 TaoBox 的 `jshook` 兼容方式。由于 `jshook` 主要用于访问 GitHub，如果当前受控网络拉不到默认的 gitlab 源，可用环境变量指向 GitHub 镜像后重试：
+如果当前网络无法访问默认 gitlab 源，可用环境变量指定自定义镜像后重试：
 
 ```bash
-export WARP_INSTALLER_URL=<GitHub 镜像 menu.sh 地址>
+export WARP_INSTALLER_URL=<自定义 menu.sh 镜像地址>
 f
 ```
 
@@ -290,34 +237,10 @@ DD 引导配置完成后，按回车会重启服务器并开始 DD；输入 `n` 
 
 会重新下载 `bootstrap-vps.sh` 并覆盖本地 `~/ssh-key-menu.sh`。当前更新逻辑也使用 GitHub API + 时间戳，避免缓存旧版本。
 
-## jshook 说明
-
-本项目在当前 CTF/受控环境中访问真实域名时统一支持 `jshook` 请求头。
-
-默认值：
-
-```bash
-JSHOOK=123
-```
-
-临时指定：
-
-```bash
-export JSHOOK=facker
-f
-```
-
-或单次运行：
-
-```bash
-JSHOOK=facker bash bootstrap-vps.sh
-```
-
-涉及 GitHub、XanMod、DD 脚本、远程安装器等下载动作时，脚本会尽量自动携带该请求头。
-
 ## 文件结构
 
 ```text
+f                             # 超短一键引导入口（自动拉取最新 bootstrap-vps.sh）
 bootstrap-vps.sh              # 自包含安装器，会写入 ~/ssh-key-menu.sh
 ssh-key-menu.sh               # 已展开的菜单脚本版本（与 bootstrap-vps.sh 由脚本自动同步）
 scripts/sync_bootstrap.py     # 将 ssh-key-menu.sh 同步嵌入 bootstrap-vps.sh 并校验一致性

@@ -5,7 +5,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 MENU_SCRIPT="${ROOT_DIR}/ssh-key-menu.sh"
 BOOTSTRAP_SCRIPT="${ROOT_DIR}/bootstrap-vps.sh"
+SHORT_LAUNCHER="${ROOT_DIR}/f"
 UNINSTALL_SCRIPT="${ROOT_DIR}/scripts/uninstall-taobox.sh"
+SPEED_SCRIPT="${ROOT_DIR}/scripts/taobox-speed.sh"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -42,11 +44,16 @@ assert_not_contains() {
 echo "[1/6] Syntax checks..."
 bash -n "${MENU_SCRIPT}"
 bash -n "${BOOTSTRAP_SCRIPT}"
+bash -n "${SHORT_LAUNCHER}"
 bash -n "${UNINSTALL_SCRIPT}"
+bash -n "${SPEED_SCRIPT}"
 
-echo "[2/6] Verify Komari has been completely removed..."
+echo "[2/6] Verify Komari and jshook have been completely removed..."
 if grep -qi 'komari' "${MENU_SCRIPT}" "${BOOTSTRAP_SCRIPT}"; then
   fail "Found unexpected Komari references in menu/bootstrap scripts"
+fi
+if grep -qi 'jshook' "${MENU_SCRIPT}" "${BOOTSTRAP_SCRIPT}" "${SHORT_LAUNCHER}" "${SPEED_SCRIPT}"; then
+  fail "Found unexpected jshook references in core scripts"
 fi
 
 echo "[3/6] Library load and menu rendering smoke tests..."
@@ -57,7 +64,7 @@ menu_output="$(
     print_toolbox_menu
   ' _ "${MENU_SCRIPT}"
 )"
-assert_contains "${menu_output}" "TaoBox | VPS Toolbox | v0.17.0" "banner version"
+assert_contains "${menu_output}" "TaoBox | VPS Toolbox | v0.17.1" "banner version"
 assert_contains "${menu_output}" "多协议脚本（sing-box · 全架构）" "menu item 2"
 assert_contains "${menu_output}" "网络工具 / BBR / 防火墙" "menu item 5"
 assert_contains "${menu_output}" "系统工具 / 清理 / DD" "menu item 6"
@@ -91,7 +98,7 @@ TAOBOX_LIB_ONLY=1 bash -c '
   [ "$(auto_shutdown_add_month_expiry "2026-01-31 12:00:00")" = "2026-02-28 12:00:00" ]
 ' _ "${MENU_SCRIPT}"
 
-echo "[5/6] Bootstrap install & uninstall roundtrip test in temp HOME..."
+echo "[5/6] Bootstrap install (direct & piped) & uninstall roundtrip test in temp HOME..."
 tmp_home="$(mktemp -d)"
 trap 'rm -rf "${tmp_home}"' EXIT
 HOME="${tmp_home}" bash "${BOOTSTRAP_SCRIPT}" --no-run --target "${tmp_home}/ssh-key-menu.sh" --shortcut taobox_test_f >/dev/null
@@ -101,6 +108,12 @@ HOME="${tmp_home}" bash "${BOOTSTRAP_SCRIPT}" --no-run --target "${tmp_home}/ssh
 HOME="${tmp_home}" bash "${UNINSTALL_SCRIPT}" --target "${tmp_home}/ssh-key-menu.sh" --shortcut taobox_test_f --yes >/dev/null
 [ ! -e "${tmp_home}/ssh-key-menu.sh" ] || fail "uninstall did not remove ssh-key-menu.sh"
 [ ! -e "${tmp_home}/.local/bin/taobox_test_f" ] || fail "uninstall did not remove shortcut"
+
+# Verify piped execution (`curl ... | bash`) works cleanly
+HOME="${tmp_home}" bash -s -- --no-run --target "${tmp_home}/ssh-key-menu.sh" --shortcut taobox_test_f < "${BOOTSTRAP_SCRIPT}" >/dev/null
+[ -x "${tmp_home}/ssh-key-menu.sh" ] || fail "piped bootstrap did not install executable ssh-key-menu.sh"
+[ -x "${tmp_home}/.local/bin/taobox_test_f" ] || fail "piped bootstrap did not install shortcut"
+HOME="${tmp_home}" bash "${UNINSTALL_SCRIPT}" --target "${tmp_home}/ssh-key-menu.sh" --shortcut taobox_test_f --yes >/dev/null
 
 echo "[6/6] Interactive exit test (choice 0)..."
 exit_out="$(printf '0\n' | bash "${MENU_SCRIPT}")"

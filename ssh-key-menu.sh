@@ -6,8 +6,7 @@ SCRIPT_NAME="$(basename "$0")"
 SCRIPT_PATH="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)/$(basename "$0")"
 APP_NAME="TaoBox"
 REPO_SLUG="tao-t356/TaoBox"
-TOOLBOX_VERSION="0.17.0"
-DEFAULT_JSHOOK="123"
+TOOLBOX_VERSION="0.17.1"
 CURRENT_USER="$(id -un)"
 CURRENT_HOME="${HOME:-/root}"
 SSH_DIR="${CURRENT_HOME}/.ssh"
@@ -48,10 +47,6 @@ ok() { printf '%s%s%s\n' "${C_GREEN}" "$*" "${C_RESET}"; }
 warn() { printf '%s%s%s\n' "${C_YELLOW}" "$*" "${C_RESET}"; }
 err() { printf '%s%s%s\n' "${C_RED}" "$*" "${C_RESET}" >&2; }
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
-
-get_effective_jshook() {
-  printf '%s' "${JSHOOK:-${DEFAULT_JSHOOK}}"
-}
 
 repeat_char() {
   local char="$1"
@@ -469,27 +464,11 @@ validate_public_key_line() {
 
 fetch_url_text() {
   local url="$1"
-  local jshook="${2:-}"
-  local effective_jshook=""
-
-  if [ -z "${jshook}" ]; then
-    effective_jshook="$(get_effective_jshook)"
-  else
-    effective_jshook="${jshook}"
-  fi
 
   if have_cmd curl; then
-    if [ -n "${effective_jshook}" ]; then
-      curl -fsSL -H "jshook: ${effective_jshook}" "${url}"
-    else
-      curl -fsSL "${url}"
-    fi
+    curl -fsSL "${url}"
   elif have_cmd wget; then
-    if [ -n "${effective_jshook}" ]; then
-      wget -qO- --header="jshook: ${effective_jshook}" "${url}"
-    else
-      wget -qO- "${url}"
-    fi
+    wget -qO- "${url}"
   else
     err "需要 curl 或 wget 其中一个命令。"
     return 1
@@ -667,7 +646,6 @@ run_remote_installer() {
   local note="${3:-}"
   local script_arg="${4:-}"
   local preset_domain="${5:-}"
-  local jshook=""
   local tmp_file=""
   local download_url=""
   local fallback_url=""
@@ -687,7 +665,6 @@ run_remote_installer() {
     say "说明: ${note}"
   fi
 
-  jshook="$(get_effective_jshook)"
   download_url="${project_url}"
 
   case "${project_url}" in
@@ -719,22 +696,22 @@ run_remote_installer() {
   if have_cmd curl; then
     download_tool="curl"
     if printf '%s' "${download_url}" | grep -q '^https://api.github.com/repos/'; then
-      if curl -fsSL -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${download_url}" -o "${tmp_file}"; then
+      if curl -fsSL -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" "${download_url}" -o "${tmp_file}"; then
         download_ok=1
       fi
     else
-      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${download_url}" -o "${tmp_file}"; then
+      if curl -fsSL -H "Cache-Control: no-cache" "${download_url}" -o "${tmp_file}"; then
         download_ok=1
       fi
     fi
   elif have_cmd wget; then
     download_tool="wget"
     if printf '%s' "${download_url}" | grep -q '^https://api.github.com/repos/'; then
-      if wget -qO "${tmp_file}" --header="Accept: application/vnd.github.raw" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${download_url}"; then
+      if wget -qO "${tmp_file}" --header="Accept: application/vnd.github.raw" --header="Cache-Control: no-cache" "${download_url}"; then
         download_ok=1
       fi
     else
-      if wget -qO "${tmp_file}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${download_url}"; then
+      if wget -qO "${tmp_file}" --header="Cache-Control: no-cache" "${download_url}"; then
         download_ok=1
       fi
     fi
@@ -757,11 +734,11 @@ run_remote_installer() {
     warn "GitHub API 下载失败或内容无效，改用上游 raw 地址重试。"
     download_ok=0
     if [ "${download_tool}" = "curl" ]; then
-      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${fallback_url}" -o "${tmp_file}"; then
+      if curl -fsSL -H "Cache-Control: no-cache" "${fallback_url}" -o "${tmp_file}"; then
         download_ok=1
       fi
     else
-      if wget -qO "${tmp_file}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${fallback_url}"; then
+      if wget -qO "${tmp_file}" --header="Cache-Control: no-cache" "${fallback_url}"; then
         download_ok=1
       fi
     fi
@@ -905,8 +882,8 @@ option_run_warp() {
   say "用途: 补齐双栈 IPv4/IPv6、全局出站、socks5 分流、WARP+"
   say "来源: ${warp_url}"
   say "说明: 将打开 fscarmen WARP 菜单，双栈相关选项在该菜单内选择。"
-  say "提示: 当前受控网络访问 GitHub 需 jshook；若默认 gitlab 源拉不到，"
-  say "      可用 GitHub 镜像覆盖：export WARP_INSTALLER_URL=<镜像地址> 后重试。"
+  say "提示: 若默认 gitlab 源无法访问，可用自定义镜像覆盖："
+  say "      export WARP_INSTALLER_URL=<镜像地址> 后重试。"
   say "--------------------------------------------------"
 
   run_remote_installer \
@@ -948,7 +925,6 @@ option_xanmod_info() {
 
 option_install_xanmod() {
   local root_cmd=""
-  local jshook=""
   local package_name=""
   local codename=""
   local tmp_script=""
@@ -990,8 +966,6 @@ option_install_xanmod() {
   say "说明: XanMod 官方当前包含并默认启用 BBRv3（名称显示为 bbr）。"
   say "安装完成后通常需要重启服务器。"
 
-  jshook="$(get_effective_jshook)"
-
   tmp_script="$(mktemp)"
   cat > "${tmp_script}" <<EOF
 set -e
@@ -1006,7 +980,7 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 rm -f /etc/apt/keyrings/xanmod-archive-keyring.gpg
-curl -fsSL -H "jshook: ${jshook}" https://dl.xanmod.org/archive.key | gpg --batch --yes --dearmor -o /etc/apt/keyrings/xanmod-archive-keyring.gpg
+curl -fsSL https://dl.xanmod.org/archive.key | gpg --batch --yes --dearmor -o /etc/apt/keyrings/xanmod-archive-keyring.gpg
 if ! curl -fsI "https://deb.xanmod.org/dists/${codename}/Release" >/dev/null 2>&1 \
   && ! curl -fsI "http://deb.xanmod.org/dists/${codename}/Release" >/dev/null 2>&1; then
   echo "XanMod APT 仓库当前不提供 ${codename} Release。"
@@ -1905,7 +1879,6 @@ option_install_realm() {
   local tmp_dir=""
   local tmp_rules=""
   local tmp_service=""
-  local jshook=""
   local download_ok=0
 
   if [ "$(uname -s 2>/dev/null)" != "Linux" ]; then
@@ -1946,16 +1919,15 @@ option_install_realm() {
   asset="realm-${target}.tar.gz"
   url="https://github.com/zhboner/realm/releases/latest/download/${asset}"
   tmp_dir="$(mktemp -d)"
-  jshook="$(get_effective_jshook)"
   say "正在下载 Realm 官方最新版本 (${target})..."
   if have_cmd curl; then
-    if curl -fL --retry 3 -H "Cache-Control: no-cache" -H "jshook: ${jshook}" \
+    if curl -fL --retry 3 -H "Cache-Control: no-cache" \
       "${url}" -o "${tmp_dir}/${asset}"; then
       download_ok=1
     fi
   elif have_cmd wget; then
     if wget -O "${tmp_dir}/${asset}" --header="Cache-Control: no-cache" \
-      --header="jshook: ${jshook}" "${url}"; then
+      "${url}"; then
       download_ok=1
     fi
   fi
@@ -2390,14 +2362,12 @@ option_allow_custom_port() {
 }
 
 option_update_toolbox() {
-  local jshook=""
   local tmp_script=""
   local api_url=""
   local raw_url=""
   local download_ok=0
   local download_tool=""
 
-  jshook="$(get_effective_jshook)"
   api_url="https://api.github.com/repos/${REPO_SLUG}/contents/bootstrap-vps.sh?ref=main&ts=$(date +%s)"
   raw_url="https://raw.githubusercontent.com/${REPO_SLUG}/main/bootstrap-vps.sh?ts=$(date +%s)"
 
@@ -2407,7 +2377,6 @@ option_update_toolbox() {
     if curl -fsSL \
       -H "Accept: application/vnd.github.raw" \
       -H "Cache-Control: no-cache" \
-      -H "jshook: ${jshook}" \
       "${api_url}" -o "${tmp_script}"; then
       download_ok=1
     fi
@@ -2416,7 +2385,6 @@ option_update_toolbox() {
     if wget -qO "${tmp_script}" \
       --header="Accept: application/vnd.github.raw" \
       --header="Cache-Control: no-cache" \
-      --header="jshook: ${jshook}" \
       "${api_url}"; then
       download_ok=1
     fi
@@ -2435,11 +2403,11 @@ option_update_toolbox() {
 
   if [ "${download_ok}" -ne 1 ]; then
     if [ "${download_tool}" = "curl" ]; then
-      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${raw_url}" -o "${tmp_script}"; then
+      if curl -fsSL -H "Cache-Control: no-cache" "${raw_url}" -o "${tmp_script}"; then
         download_ok=1
       fi
     else
-      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${raw_url}"; then
+      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" "${raw_url}"; then
         download_ok=1
       fi
     fi
@@ -2469,7 +2437,6 @@ option_update_toolbox() {
 }
 
 option_uninstall_toolbox() {
-  local jshook=""
   local tmp_script=""
   local api_url="https://api.github.com/repos/${REPO_SLUG}/contents/scripts/uninstall-taobox.sh?ref=main&ts=$(date +%s)"
   local raw_url="https://raw.githubusercontent.com/${REPO_SLUG}/main/scripts/uninstall-taobox.sh?ts=$(date +%s)"
@@ -2485,14 +2452,12 @@ option_uninstall_toolbox() {
     *) say "已取消。"; return 0 ;;
   esac
 
-  jshook="$(get_effective_jshook)"
   tmp_script="$(mktemp)"
   if have_cmd curl; then
     download_tool="curl"
     if curl -fsSL \
       -H "Accept: application/vnd.github.raw" \
       -H "Cache-Control: no-cache" \
-      -H "jshook: ${jshook}" \
       "${api_url}" -o "${tmp_script}"; then
       download_ok=1
     fi
@@ -2501,7 +2466,6 @@ option_uninstall_toolbox() {
     if wget -qO "${tmp_script}" \
       --header="Accept: application/vnd.github.raw" \
       --header="Cache-Control: no-cache" \
-      --header="jshook: ${jshook}" \
       "${api_url}"; then
       download_ok=1
     fi
@@ -2515,11 +2479,11 @@ option_uninstall_toolbox() {
 
   if [ "${download_ok}" -ne 1 ] && [ -n "${download_tool}" ]; then
     if [ "${download_tool}" = "curl" ]; then
-      if curl -fsSL -H "Cache-Control: no-cache" -H "jshook: ${jshook}" "${raw_url}" -o "${tmp_script}"; then
+      if curl -fsSL -H "Cache-Control: no-cache" "${raw_url}" -o "${tmp_script}"; then
         download_ok=1
       fi
     else
-      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" --header="jshook: ${jshook}" "${raw_url}"; then
+      if wget -qO "${tmp_script}" --header="Cache-Control: no-cache" "${raw_url}"; then
         download_ok=1
       fi
     fi
@@ -3083,7 +3047,6 @@ option_auto_shutdown_cancel() {
 
 run_dd_reinstall_system() {
   local root_cmd=""
-  local jshook=""
   local distro="$1"
   local version="$2"
   local root_pass=""
@@ -3112,8 +3075,6 @@ run_dd_reinstall_system() {
     warn "密码不能为空。"
     return 0
   fi
-
-  jshook="$(get_effective_jshook)"
 
   if [ "${distro}" = "windows" ] && [ "${version}" = "11" ]; then
     disk_source="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
@@ -3170,13 +3131,13 @@ run_dd_reinstall_system() {
   tmp_file="$(mktemp)"
   local dl_ok=0
   if have_cmd curl; then
-    if curl -fsSL --retry 3 --connect-timeout 10 -H "jshook: ${jshook}" \
+    if curl -fsSL --retry 3 --connect-timeout 10 \
       "${reinstall_url}?ts=$(date +%s)" -o "${tmp_file}"; then
       dl_ok=1
     fi
   elif have_cmd wget; then
     if wget --tries=3 --timeout=20 -qO "${tmp_file}" \
-      --header="jshook: ${jshook}" "${reinstall_url}?ts=$(date +%s)"; then
+      "${reinstall_url}?ts=$(date +%s)"; then
       dl_ok=1
     fi
   else

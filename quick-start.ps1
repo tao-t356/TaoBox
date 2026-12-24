@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $inventoryExample = Join-Path $repoRoot 'inventory\hosts.csv.example'
@@ -44,8 +44,6 @@ if (-not $githubUser) {
     throw 'GitHub 用户名不能为空。'
 }
 
-$jshook = Read-Host 'jshook（当前环境需要，留空则不带）'
-
 if (-not (Test-Path $privateKey)) {
     if (-not (Test-Path $privateKeyDir)) {
         New-Item -ItemType Directory -Force -Path $privateKeyDir | Out-Null
@@ -90,10 +88,6 @@ try {
         '--output-ssh-config', $generatedConfig
         '--mode', 'merge'
     )
-
-    if ($jshook) {
-        $arguments += @('--jshook', $jshook)
-    }
 
     if ($defaultPassword) {
         $arguments += @('--default-password', $defaultPassword)

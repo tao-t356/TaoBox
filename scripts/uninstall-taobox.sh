@@ -91,7 +91,11 @@ remove_path_entry() {
 
 if [ "${ASSUME_YES}" -ne 1 ]; then
   printf '将卸载 TaoBox 菜单本身，但保留所有通过 TaoBox 安装的服务和数据。继续？[y/N]: '
-  IFS= read -r answer || answer=""
+  if [ ! -t 0 ] && [ -r /dev/tty ] && (: </dev/tty) 2>/dev/null; then
+    IFS= read -r answer </dev/tty || answer=""
+  else
+    IFS= read -r answer || answer=""
+  fi
   case "${answer}" in
     y|Y|yes|YES) ;;
     *) echo '已取消。'; exit 0 ;;
